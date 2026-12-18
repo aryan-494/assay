@@ -11,8 +11,8 @@ COPY packages/assay ./packages/assay
 
 RUN pip install --no-cache-dir -e ./packages/assay
 
-COPY apps/api ./apps/api
+COPY apps/ai ./apps/ai
 
 EXPOSE 8000
 
-CMD ["uvicorn", "main:app", "--app-dir", "apps/api", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "main:app", "--app-dir", "apps/ai", "--host", "0.0.0.0", "--port", "8000"]
