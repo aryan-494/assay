@@ -1,0 +1,7 @@
+-- Copy real prices from each provider's pricing page and record the page and the date.
+-- NEVER guess a price. Leave a model out until you have read its price from the pricing page.
+-- Rename this file to model_prices.sql after filling it in, then load it as the owner role.
+--
+-- INSERT INTO model_prices (provider, model, kind, usd_per_1m, effective_from, source_url) VALUES
+--   ('<provider>', '<model id exactly as the API returns it>', 'input',  0.000000, '2026-12-18', '<pricing page url>'),
+--   ('<provider>', '<model id exactly as the API returns it>', 'output', 0.000000, '2026-12-18', '<pricing page url>');

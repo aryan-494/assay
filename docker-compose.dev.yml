@@ -1,0 +1,12 @@
+# Development override. Use together with the base file:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis minio
+services:
+  postgres:
+    environment:
+      # read by db/init/001_roles.sh on first start
+      DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD}
+      DB_WORKER_PASSWORD: ${DB_WORKER_PASSWORD}
+
+    volumes:
+      - ./db:/db:ro        # makes db/tests available inside the container

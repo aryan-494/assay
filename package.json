@@ -1,0 +1,14 @@
+{
+  "name": "assay",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.34.10",
+  "scripts": {
+    "db:up": "docker compose -f compose.yaml -f docker-compose.dev.yml up -d postgres",
+    "db:down": "docker compose -f compose.yaml -f docker-compose.dev.yml down",
+    "db:migrate": "pnpm --filter api db:migrate",
+    "db:check": "pnpm --filter api db:check",
+    "db:test": "docker compose -f compose.yaml -f docker-compose.dev.yml exec -T postgres sh /db/tests/run.sh",
+    "db:psql": "docker compose -f compose.yaml -f docker-compose.dev.yml exec postgres psql -U evalrag_app -d assay"
+  }
+}
