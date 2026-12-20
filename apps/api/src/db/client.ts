@@ -8,6 +8,7 @@ export const pool = new Pool({
   max: Number(process.env.DB_POOL_MAX ?? 10),
 });
 
+/* Converts TypeScript queries into SQL */
 export const db = drizzle(pool, { schema });
 
 export type Db = typeof db;
