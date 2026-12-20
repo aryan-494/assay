@@ -8,18 +8,38 @@
     "db:pull": "drizzle-kit pull",
     "typecheck": "tsc --noEmit",
     "db:check": "node --env-file=../../.env --import tsx src/db/check-schema.ts",
-    "test": "node --env-file=../../.env ./node_modules/vitest/vitest.mjs run"
+    "test": "node --env-file=../../.env ./node_modules/vitest/vitest.mjs run",
+    "dev": "tsx watch src/server.ts",
+    "start": "tsx src/server.ts",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration"
   },
   "dependencies": {
+    "argon2": "^0.45.3",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
     "drizzle-orm": "^0.44.0",
-    "pg": "^8.13.0"
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^9.0.0",
+    "jose": "^6.3.1",
+    "pg": "^8.13.0",
+    "pino": "^10.4.0",
+    "pino-http": "^11.0.0"
   },
   "devDependencies": {
+    "@types/cookie-parser": "^1.4.10",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.11.0",
+    "@types/supertest": "^7.2.1",
     "drizzle-kit": "^0.31.0",
+    "pino-pretty": "^13.2.0",
+    "supertest": "^7.3.2",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0",
-    "@types/pg": "^8.11.0",
-    "@types/node": "^22.0.0",
     "vitest": "^3.0.0"
   }
 }
