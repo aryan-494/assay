@@ -9,6 +9,18 @@
     "db:migrate": "pnpm --filter api db:migrate",
     "db:check": "pnpm --filter api db:check",
     "db:test": "docker compose -f compose.yaml -f docker-compose.dev.yml exec -T postgres sh /db/tests/run.sh",
-    "db:psql": "docker compose -f compose.yaml -f docker-compose.dev.yml exec postgres psql -U evalrag_app -d assay"
+    "db:psql": "docker compose -f compose.yaml -f docker-compose.dev.yml exec postgres psql -U evalrag_app -d assay",
+    "api:dev": "pnpm --filter api dev",
+    "api:test": "pnpm --filter api test",
+    "api:smoke": "bash apps/api/scripts/smoke-auth.sh"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "argon2",
+      "esbuild"
+    ]
   }
 }
