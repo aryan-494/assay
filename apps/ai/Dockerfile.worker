@@ -1,0 +1,8 @@
+# Worker image (not built in my sandbox: build it once yourself). Build context: apps/ai
+FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+WORKDIR /app
+COPY pyproject.toml ./
+COPY src ./src
+RUN pip install .
+CMD ["python", "-m", "evalrag_ai.worker.main"]
