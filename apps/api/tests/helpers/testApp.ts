@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq, inArray, like } from "drizzle-orm";
 import pino from "pino";
 import request from "supertest";
-import { createApp } from "../../src/app";
+import { createApp, type AppDeps } from "../../src/app";
 import { loadConfig } from "../../src/config/env";
 import { db } from "../../src/db/client";
 import { users, workspaces } from "../../src/db/schema";
@@ -11,7 +11,7 @@ export const TEST_DOMAIN = "@test.assay";
 export const TEST_SECRET = "test-secret-test-secret-test-secret-123456";
 
 /** Builds a fully wired app with cheap Argon2 settings and rate limiting off (tests opt in). */
-export function makeApp(overrides: Record<string, string> = {}) {
+export function makeApp(overrides: Record<string, string> = {}, deps: AppDeps = {}) {
   const config = loadConfig({
     NODE_ENV: "test",
     DATABASE_URL: process.env["DATABASE_URL"] ?? "postgresql://unused",
@@ -22,7 +22,7 @@ export function makeApp(overrides: Record<string, string> = {}) {
     CORS_ORIGINS: "http://localhost:3000",
     ...overrides,
   });
-  const ctx = createApp(config, pino({ level: "silent" }));
+  const ctx = createApp(config, pino({ level: "silent" }), deps);
   return { ...ctx, config, http: request(ctx.app) };
 }
 export type TestApp = ReturnType<typeof makeApp>;

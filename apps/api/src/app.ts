@@ -6,26 +6,38 @@ import { randomUUID } from "node:crypto";
 import { pinoHttp } from "pino-http";
 import type { Logger } from "pino";
 import type { Config } from "./config/env";
+import type { UploadConfig } from "./config/uploads";
 import { pool } from "./db/client";
 import { createAccessTokenService } from "./lib/accessToken";
 import { createPasswordHasher } from "./lib/password";
+import type { ObjectStorage } from "./lib/storage";
 import { errorHandler, notFoundHandler } from "./middleware/errorHandler";
 import { createRateLimiters } from "./middleware/rateLimit";
 import { authRouter, meRouter } from "./modules/auth/auth.routes";
 import { AuthService } from "./modules/auth/auth.service";
+import { documentsRouter } from "./modules/documents/documents.routes";
+import { DocumentService } from "./modules/documents/documents.service";
+import { JobService } from "./modules/jobs/jobs.service";
+import { jobsRouter } from "./modules/jobs/jobs.routes";
 import { workspacesRouter } from "./modules/workspaces/workspaces.routes";
 import { WorkspaceService } from "./modules/workspaces/workspaces.service";
+
+/** Optional collaborators. Without `uploads`, the document and job routes are simply not mounted. */
+export interface AppDeps {
+  uploads?: { config: UploadConfig; storage: ObjectStorage };
+}
 
 export interface AppContext {
   app: Express;
   auth: AuthService;
   workspaces: WorkspaceService;
+  documents?: DocumentService;
 }
 
 const REQUEST_ID_RE = /^[A-Za-z0-9._-]{8,64}$/;
 
 /** Builds the Express app. Pure function of its inputs, so tests can create as many as they like. */
-export function createApp(config: Config, logger: Logger): AppContext {
+export function createApp(config: Config, logger: Logger, deps: AppDeps = {}): AppContext {
   const app = express();
   app.disable("x-powered-by");
   if (config.TRUST_PROXY_HOPS > 0) app.set("trust proxy", config.TRUST_PROXY_HOPS);
@@ -35,6 +47,7 @@ export function createApp(config: Config, logger: Logger): AppContext {
   const auth = new AuthService({ hasher, tokens, refreshTtlDays: config.REFRESH_TTL_DAYS, logger });
   const workspaces = new WorkspaceService();
   const limits = createRateLimiters(config);
+  const documents = deps.uploads ? new DocumentService(deps.uploads.storage, deps.uploads.config, logger) : undefined;
 
   // 1. request id + structured logging (never logs bodies, tokens or cookies)
   app.use(
@@ -79,10 +92,18 @@ export function createApp(config: Config, logger: Logger): AppContext {
   app.get("/readyz", async (_req, res) => {
     try {
       await pool.query("SELECT 1");
-      res.json({ status: "ready", checks: { postgres: "ok" } });
     } catch {
-      res.status(503).json({ status: "not_ready", checks: { postgres: "down" } });
+      return void res.status(503).json({ status: "not_ready", checks: { postgres: "down" } });
     }
+    if (deps.uploads) {
+      try {
+        await deps.uploads.storage.ping();
+      } catch {
+        return void res.status(503).json({ status: "not_ready", checks: { postgres: "ok", storage: "down" } });
+      }
+      return void res.json({ status: "ready", checks: { postgres: "ok", storage: "ok" } });
+    }
+    res.json({ status: "ready", checks: { postgres: "ok" } });
   });
 
   // 4. rate limit, body parsing, cookies
@@ -93,9 +114,22 @@ export function createApp(config: Config, logger: Logger): AppContext {
   // 5. routes
   app.use("/v1/auth", authRouter({ config, auth, tokens, limits }));
   app.use("/v1/me", meRouter({ auth, tokens }));
+  if (deps.uploads && documents) {
+    // Mounted BEFORE the workspaces router: both share the /v1/workspaces/:ws prefix.
+    app.use(
+      "/v1/workspaces/:ws/documents",
+      documentsRouter({
+        documents, workspaces, tokens, logger,
+        storage: deps.uploads.storage,
+        config: deps.uploads.config,
+        rateLimitEnabled: config.RATE_LIMIT_ENABLED,
+      }),
+    );
+    app.use("/v1/workspaces/:ws/jobs", jobsRouter(new JobService(), workspaces, tokens));
+  }
   app.use("/v1/workspaces", workspacesRouter(workspaces, tokens));
 
   app.use(notFoundHandler);
   app.use(errorHandler);
-  return { app, auth, workspaces };
+  return { app, auth, workspaces, ...(documents ? { documents } : {}) };
 }
