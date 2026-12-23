@@ -26,6 +26,15 @@ class S3Settings:
         return cls(s.s3_bucket, s.s3_access_key.get_secret_value(), s.s3_secret_key.get_secret_value(), s.s3_region, s.s3_endpoint, s.force_path_style)
 
 
+_TRANSIENT_CODES = {"RequestTimeout", "RequestTimeTooSkewed", "SlowDown", "Throttling", "ThrottlingException", "InternalError", "ServiceUnavailable", "RequestLimitExceeded"}
+
+
+def _transient(exc: ClientError) -> bool:
+    """Server-side and throttling errors may clear up; 4xx errors such as AccessDenied will not."""
+    status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+    return status >= 500 or status == 429 or exc.response.get("Error", {}).get("Code", "") in _TRANSIENT_CODES
+
+
 class ObjectStore:
     def __init__(self, cfg: S3Settings) -> None:
         self.bucket = cfg.bucket
@@ -55,9 +64,9 @@ class ObjectStore:
             code = exc.response.get("Error", {}).get("Code", "")
             if code in ("NoSuchKey", "404", "NotFound"):
                 raise StorageError("The original file is missing from object storage.") from None
-            raise StorageError(f"Object storage returned an error ({code or 'unknown'}).") from None
+            raise StorageError(f"Object storage returned an error ({code or 'unknown'}).", retryable=_transient(exc)) from None
         except BotoCoreError as exc:
-            raise StorageError(f"Could not reach object storage ({type(exc).__name__}).") from None
+            raise StorageError(f"Could not reach object storage ({type(exc).__name__}).", retryable=True) from None
         if len(body) != expected_size:
             raise StorageError(f"The stored file size ({len(body)}{'+' if len(body) > expected_size else ''} bytes) does not match the database ({expected_size}).")
         if expected_sha256 is not None and hashlib.sha256(body).digest() != expected_sha256:
@@ -68,6 +77,6 @@ class ObjectStore:
         try:
             self._client.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type)
         except ClientError as exc:
-            raise StorageError(f"Object storage rejected the write ({exc.response.get('Error', {}).get('Code', 'unknown')}).") from None
+            raise StorageError(f"Object storage rejected the write ({exc.response.get('Error', {}).get('Code', 'unknown')}).", retryable=_transient(exc)) from None
         except BotoCoreError as exc:
-            raise StorageError(f"Could not reach object storage ({type(exc).__name__}).") from None
+            raise StorageError(f"Could not reach object storage ({type(exc).__name__}).", retryable=True) from None
