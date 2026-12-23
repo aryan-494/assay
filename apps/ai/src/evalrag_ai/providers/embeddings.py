@@ -133,10 +133,11 @@ class GeminiEmbeddings:
                     return self._parse(resp, len(batch))
                 last = f"HTTP {resp.status_code}: {self._error_message(resp)}"
                 if resp.status_code not in self._TRANSIENT:
-                    raise EmbeddingError(f"Gemini embeddings request failed ({last}).")
+                    raise EmbeddingError(f"Gemini embeddings request failed ({last}).", retryable=False)
             if attempt < self._max_attempts:
                 self._sleep(min(30.0, 1.0 * 2 ** (attempt - 1)) * (0.5 + random.random()))
-        raise EmbeddingError(f"Gemini embeddings request failed after {self._max_attempts} attempts ({last}).")
+        # Transient trouble that outlasted the in-call retries: a later job-level retry may well succeed.
+        raise EmbeddingError(f"Gemini embeddings request failed after {self._max_attempts} attempts ({last}).", retryable=True)
 
     def _error_message(self, resp: httpx.Response) -> str:
         try:
@@ -150,7 +151,7 @@ class GeminiEmbeddings:
             items = resp.json()["embeddings"]
             vectors = [[float(x) for x in item["values"]] for item in items]
         except Exception:
-            raise EmbeddingError("Gemini returned a response in an unexpected format.") from None
+            raise EmbeddingError("Gemini returned a response in an unexpected format.", retryable=True) from None
         # Truncated (reduced-size) Gemini embeddings are not unit length; normalize so cosine distance behaves.
         return _check([_l2(v) for v in vectors], expected, self.dimensions)
 
