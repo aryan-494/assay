@@ -32,4 +32,4 @@ jobs:
           pip install pytest pytest-cov moto
 
       - name: Run tests
-        run: pytest -m "not chaos"
+        run: python -m pytest -m "not chaos"
