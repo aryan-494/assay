@@ -1,4 +1,8 @@
-"""Keeps jobs.heartbeat_at fresh while a job runs, on its own connection. (The reaper that reads it is Day 6.)"""
+"""Keeps jobs.heartbeat_at fresh while a job runs, on its own connection.
+
+Also notices when this worker has LOST the job (the reaper gave it away): the update then matches no row, `lost` is
+set, and the handler stops at its next checkpoint instead of finishing work nobody will accept.
+"""
 from __future__ import annotations
 
 import logging
@@ -15,11 +19,17 @@ class Heartbeat:
     def __init__(self, database_url: str, worker_id: str, interval: float) -> None:
         self._url, self._worker, self._interval = database_url, worker_id, interval
         self._stop = threading.Event()
+        self._lost = threading.Event()
         self._thread: threading.Thread | None = None
+
+    @property
+    def lost(self) -> bool:
+        return self._lost.is_set()
 
     def start(self, job_id: UUID) -> None:
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, args=(job_id, self._stop), name="heartbeat", daemon=True)
+        self._lost = threading.Event()
+        self._thread = threading.Thread(target=self._run, args=(job_id, self._stop, self._lost), name="heartbeat", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
@@ -28,7 +38,7 @@ class Heartbeat:
             self._thread.join(timeout=5)
             self._thread = None
 
-    def _run(self, job_id: UUID, stop: threading.Event) -> None:
+    def _run(self, job_id: UUID, stop: threading.Event, lost: threading.Event) -> None:
         try:
             conn = connect(self._url)
         except Exception:
@@ -37,10 +47,14 @@ class Heartbeat:
         try:
             while not stop.wait(self._interval):
                 try:
-                    conn.execute(
+                    cur = conn.execute(
                         "UPDATE jobs SET heartbeat_at = now() WHERE id = %s AND status = 'running' AND locked_by = %s",
                         (job_id, self._worker),
                     )
+                    if cur.rowcount == 0:
+                        log.warning("job ownership lost " + kv(job=job_id, worker=self._worker))
+                        lost.set()
+                        return
                 except Exception:
                     log.warning("heartbeat update failed " + kv(job=job_id))
         finally:
