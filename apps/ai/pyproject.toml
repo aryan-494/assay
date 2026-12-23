@@ -16,7 +16,7 @@ dependencies = [
 [dependency-groups]
 dev = [
   "pytest>=8",
-  "moto[s3]>=5",
+  "moto[s3,server]>=5",
   "reportlab>=4",
 ]
 
@@ -30,5 +30,9 @@ packages = ["src/evalrag_ai"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "tests"]
-markers = ["integration: needs Postgres (DATABASE_URL_WORKER + DATABASE_URL_OWNER); skipped when they are not set"]
+markers = [
+  "integration: needs Postgres (DATABASE_URL_WORKER + DATABASE_URL_OWNER); skipped when they are not set",
+  "chaos: slow, starts and kills real worker processes; run with `pytest -m chaos`",
+]
+addopts = "-m \"not chaos\""
 filterwarnings = ["ignore::DeprecationWarning"]

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -22,11 +23,14 @@ from psycopg.types.json import Jsonb
 from evalrag_ai.core.config import WorkerSettings
 from evalrag_ai.core.logging import kv
 from evalrag_ai.db.tenant import tenant_tx
-from evalrag_ai.ingestion.errors import DocumentGone, EmbeddingError, IngestionError, JobPayloadError, RecipeError, StorageError
+from evalrag_ai.ingestion.errors import (
+    DocumentGone, EmbeddingError, IngestionError, JobPayloadError, OwnershipLost, RecipeError, ShutdownRequested,
+)
 from evalrag_ai.ingestion.parsers import ParseLimits
 from evalrag_ai.ingestion.pipeline import PARSE_VERSION, Processed, process_document
 from evalrag_ai.providers.embeddings import EmbeddingProvider
 from evalrag_ai.storage import ObjectStore
+from evalrag_ai.worker.lifecycle import fail_job, release_job
 from evalrag_ai.worker.queue import Job, finish_job
 
 log = logging.getLogger(__name__)
@@ -34,11 +38,17 @@ log = logging.getLogger(__name__)
 TOKEN_METHOD = {"token_count_method": "chars/4 estimate"}
 
 
+def _no_checkpoint() -> None:
+    return None
+
+
 @dataclass(slots=True)
 class Deps:
     settings: WorkerSettings
     store: ObjectStore
     embedder: EmbeddingProvider
+    # Called between phases. Raises OwnershipLost (the job was taken away) or ShutdownRequested (release it).
+    checkpoint: Callable[[], None] = _no_checkpoint
 
 
 def _vec(v: list[float]) -> str:
@@ -58,9 +68,18 @@ def _payload_ids(job: Job) -> tuple[UUID, UUID]:
     return doc_id, cfg_id
 
 
+# Errors that are not IngestionErrors but are still worth retrying: the infrastructure, not the document, was the problem.
+_TRANSIENT_EXCEPTIONS = (psycopg.OperationalError, psycopg.InterfaceError, TimeoutError, ConnectionError)
+
+
 def run_ingest_job(conn: psycopg.Connection, job: Job, worker_id: str, deps: Deps) -> str:
-    """Process one claimed job to a terminal state. Returns 'succeeded', 'canceled' or 'failed'."""
+    """Process one claimed job. Returns what happened to it:
+
+    'succeeded' | 'canceled' (document deleted) | 'failed' (permanent error) | 'retrying' (requeued with backoff)
+    | 'dead' (retries used up) | 'released' (shutdown) | 'abandoned' (this worker lost the job; nothing written)
+    """
     started = time.monotonic()
+    s = deps.settings
     try:
         chunk_count = _ingest(conn, job, worker_id, deps)
         log.info("job succeeded " + kv(job=job.id, chunks=chunk_count, seconds=round(time.monotonic() - started, 2)))
@@ -69,14 +88,31 @@ def run_ingest_job(conn: psycopg.Connection, job: Job, worker_id: str, deps: Dep
         _cancel(conn, job, worker_id)
         log.info("job canceled: document deleted " + kv(job=job.id))
         return "canceled"
+    except OwnershipLost:
+        log.warning("job abandoned: this worker no longer owns it " + kv(job=job.id, worker=worker_id))
+        return "abandoned"
+    except ShutdownRequested:
+        released = _release(conn, job, worker_id)
+        log.info("job released for shutdown " + kv(job=job.id, released=released))
+        return "released" if released else "abandoned"
     except IngestionError as exc:
-        message = str(exc)
+        message, retryable = str(exc), exc.retryable
+    except _TRANSIENT_EXCEPTIONS:
+        log.exception("transient infrastructure error " + kv(job=job.id))
+        message, retryable = "A temporary infrastructure problem interrupted processing.", True
     except Exception:
         log.exception("unexpected error in ingest job " + kv(job=job.id))
-        message = "Internal error while processing the document (details are in the worker log)."
-    _fail(conn, job, worker_id, message)
-    log.warning("job failed " + kv(job=job.id, reason=message[:200]))
-    return "failed"
+        message, retryable = "Internal error while processing the document (details are in the worker log).", False
+
+    transition = _record_failure(conn, job, worker_id, message, retryable, s)
+    if transition is None:
+        log.warning("failure not recorded: job is no longer owned or the database is unreachable " + kv(job=job.id))
+        return "abandoned"
+    if transition.will_retry:
+        log.warning("job will retry " + kv(job=job.id, attempt=f"{transition.attempts}/{transition.max_attempts}", in_s=round(transition.delay_seconds), reason=message[:200]))
+        return "retrying"
+    log.error("job ended " + kv(job=job.id, status=transition.status, attempts=transition.attempts, reason=message[:200]))
+    return transition.status  # 'failed' or 'dead'
 
 
 # ---------------------------------------------------------------- pipeline
@@ -106,6 +142,7 @@ def _ingest(conn: psycopg.Connection, job: Job, worker_id: str, deps: Deps) -> i
             (doc_id, cfg_id, ws),
         )
 
+    deps.checkpoint()
     _check_recipe(cfg, deps)
     sha = bytes(doc["content_sha256"])
 
@@ -117,8 +154,11 @@ def _ingest(conn: psycopg.Connection, job: Job, worker_id: str, deps: Deps) -> i
         chunk_strategy=cfg["chunk_strategy"], chunk_size=cfg["chunk_size"], chunk_overlap=cfg["chunk_overlap"],
         limits=ParseLimits(s.parse_max_pages, s.parse_timeout_seconds, s.parse_max_chars),
     )
+    deps.checkpoint()
     parsed_key = f"parsed/{ws}/{sha.hex()}/{PARSE_VERSION}.txt"
     deps.store.put_bytes(parsed_key, processed.parsed.text.encode("utf-8"), "text/plain; charset=utf-8")
+
+    deps.checkpoint()
 
     # 3 + 4. embed only what the cache does not have
     model_key = deps.embedder.model_key
@@ -135,10 +175,11 @@ def _ingest(conn: psycopg.Connection, job: Job, worker_id: str, deps: Deps) -> i
     log.info("embedding " + kv(job=job.id, chunks=len(processed.chunks), unique=len(unique), cached=len(cached), embedded=len(missing)))
 
     # 5. persist atomically
+    deps.checkpoint()  # last chance to stop before writing
     with tenant_tx(conn, ws):
         _persist(conn, ws, doc_id, cfg_id, processed, parsed_key, model_key, new_embeddings)
         if not finish_job(conn, job, worker_id, "succeeded"):
-            raise IngestionError("This worker no longer owns the job; nothing was written.")  # rolls the whole tx back
+            raise OwnershipLost  # rolls the whole transaction back: nothing is written
     return len(processed.chunks)
 
 
@@ -230,32 +271,21 @@ def _persist(
 
 # ---------------------------------------------------------------- terminal states other than success
 
-def _fail(conn: psycopg.Connection, job: Job, worker_id: str, message: str) -> None:
-    message = message[:1000]
+def _record_failure(conn: psycopg.Connection, job: Job, worker_id: str, message: str, retryable: bool, s: WorkerSettings):
+    """Schedule a retry or end the job. None when the job is not ours any more or the database cannot be reached."""
     try:
-        try:
-            doc_id, cfg_id = _payload_ids(job)
-        except JobPayloadError:
-            doc_id = cfg_id = None
-        if job.workspace_id is not None and doc_id is not None:
-            with tenant_tx(conn, job.workspace_id):
-                conn.execute(
-                    "UPDATE document_index_status SET status = 'failed', error = %s, updated_at = now() WHERE document_id = %s AND index_config_id = %s",
-                    (message, doc_id, cfg_id),
-                )
-                # Show the document as failed unless another recipe has already made it usable.
-                conn.execute(
-                    """UPDATE documents SET status = 'failed', error = %s
-                       WHERE id = %s AND deleted_at IS NULL
-                         AND NOT EXISTS (SELECT 1 FROM document_index_status s WHERE s.document_id = documents.id AND s.status = 'ready')""",
-                    (message, doc_id),
-                )
-                finish_job(conn, job, worker_id, "failed", message)
-        else:
-            with conn.transaction():
-                finish_job(conn, job, worker_id, "failed", message)
+        return fail_job(conn, job, worker_id, message, retryable=retryable, base=s.retry_base_seconds, cap=s.retry_max_seconds)
     except Exception:
         log.exception("could not record job failure " + kv(job=job.id))
+        return None  # the job stays 'running'; without heartbeats the reaper will recover it
+
+
+def _release(conn: psycopg.Connection, job: Job, worker_id: str) -> bool:
+    try:
+        return release_job(conn, job, worker_id, "Released because the worker was shutting down.")
+    except Exception:
+        log.exception("could not release job " + kv(job=job.id))
+        return False
 
 
 def _cancel(conn: psycopg.Connection, job: Job, worker_id: str) -> None:

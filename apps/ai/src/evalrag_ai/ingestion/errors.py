@@ -2,7 +2,18 @@
 
 
 class IngestionError(Exception):
-    """Base class. `str(error)` is user-safe: no file contents, keys or connection strings."""
+    """Base class. `str(error)` is user-safe: no file contents, keys or connection strings.
+
+    `retryable` says whether trying again later could succeed. Day 6 uses it to choose between retry-with-backoff
+    and a terminal failure. The default is False: a new kind of error never retries by accident.
+    """
+
+    retryable: bool = False
+
+    def __init__(self, message: str = "", *, retryable: bool | None = None) -> None:
+        super().__init__(message)
+        if retryable is not None:
+            self.retryable = retryable
 
 
 class ParseError(IngestionError):
@@ -27,3 +38,11 @@ class JobPayloadError(IngestionError):
 
 class DocumentGone(Exception):
     """The document was soft-deleted (or removed) before results were written. Not a failure: the job is canceled."""
+
+
+class OwnershipLost(Exception):
+    """This worker no longer owns the job (it was reaped and may be running elsewhere). Stop quietly; write nothing."""
+
+
+class ShutdownRequested(Exception):
+    """The worker is shutting down and the grace period is over. The job is released back to the queue."""

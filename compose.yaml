@@ -45,6 +45,7 @@ services:
       context: ./apps/ai
       dockerfile: Dockerfile.worker
     container_name: assay-worker
+    stop_grace_period: 45s
     depends_on:
       postgres:
         condition: service_healthy

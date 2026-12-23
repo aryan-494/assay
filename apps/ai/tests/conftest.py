@@ -176,3 +176,26 @@ def worker_conn():
     conn = connect(get_env("DATABASE_URL_WORKER"))  # type: ignore[arg-type]
     yield conn
     conn.close()
+
+
+@pytest.fixture()
+def conn2():
+    """A second worker-role connection, for tests that need two workers at once."""
+    conn = connect(get_env("DATABASE_URL_WORKER"))  # type: ignore[arg-type]
+    yield conn
+    conn.close()
+
+
+@pytest.fixture()
+def store_down(deps):
+    """store_down(error) makes downloads raise that error; store_down(None) restores them."""
+    original = deps.store.get_bytes
+
+    def install(error: Exception | None) -> None:
+        def broken(*a, **kw):
+            raise error  # type: ignore[misc]
+
+        deps.store.get_bytes = original if error is None else broken  # type: ignore[method-assign]
+
+    yield install
+    deps.store.get_bytes = original  # type: ignore[method-assign]
