@@ -1,0 +1,57 @@
+name: Assay Integration CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ai-integration:
+    name: Python integration and chaos tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-postgres
+          POSTGRES_DB: assay
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d assay"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: assay
+      PGHOST: localhost
+      PGPORT: 5432
+      PGPASSWORD: ci-postgres
+      DB_OWNER_PASSWORD: ci-owner
+      DB_APP_PASSWORD: ci-app
+      DB_WORKER_PASSWORD: ci-worker
+      DATABASE_URL: postgresql://evalrag_app:ci-app@localhost:5432/assay
+      DATABASE_URL_OWNER: postgresql://evalrag_owner:ci-owner@localhost:5432/assay
+      DATABASE_URL_WORKER: postgresql://evalrag_worker:ci-worker@localhost:5432/assay
+      S3_BUCKET: assay-test
+      S3_ACCESS_KEY: test
+      S3_SECRET_KEY: test
+      S3_REGION: us-east-1
+      EMBEDDING_PROVIDER: fake
+      EMBEDDING_MODEL: fake-model
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify PostgreSQL availability
+        run: pg_isready -h localhost -p 5432 -U postgres -d assay
