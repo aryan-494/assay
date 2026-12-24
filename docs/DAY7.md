@@ -127,3 +127,74 @@ The blueprint's `POST /internal/v1/retrieve` requires a signed service-to-servic
 ## 10. Next
 
 Day 9: Postgres full-text search + Reciprocal Rank Fusion (`retrieval/fts.py`, `fusion.py`) on top of this module's `VectorHit`s. Separately, `ci/ai-integration.workflow.example.yml` (untested) would make CI run the Python integration tests instead of skipping them.
+
+## 11. Local integration verification
+
+Verified in the Assay WSL environment on December 24, 2026.
+
+### Environment
+
+- Python 3.14.4
+- PostgreSQL 16 Docker image
+- pgvector 1.0.0
+- SeaweedFS object storage
+- Existing Day 6 worker reliability implementation
+
+### Test results
+
+| Suite | Result | Duration |
+|---|---|---|
+| Non-chaos regression | 163 passed, 4 deselected | 142.32s |
+| Chaos regression | 4 passed | 28.96s |
+| Total | 167 passed | 171.28s |
+
+### Integration issues resolved
+
+The running Docker ingestion worker competed with pytest workers
+for queued ingestion jobs. Stopping the background worker resolved
+the observed worker-count failures.
+
+Keep the background worker stopped during integration testing.
+
+The original HNSW tests assumed pgvector 0.6.0 behavior.
+The local pgvector 1.0.0 installation supports iterative scanning.
+
+A legacy HNSW fixture now disables iterative scanning only during
+the relevant diagnostic test.
+
+The exact fallback test uses fault injection to simulate ANN
+under-returning and verifies the real PostgreSQL exact search.
+
+Verified escalation sequence: 200, 400, 800, 1000.
+
+Production retrieval behavior was not modified for these fixes.
+
+### Local recall benchmark
+
+| Strategy | Small recall@10 | Large recall@10 | Small ms/query | Large ms/query |
+|---|---:|---:|---:|---:|
+| Raw HNSW ef=40 | 1.000 | 1.000 | 29.9 | 10.1 |
+| Raw HNSW ef=100 | 1.000 | 1.000 | 25.7 | 9.9 |
+| Raw HNSW ef=200 | 1.000 | 1.000 | 24.3 | 10.7 |
+| Raw HNSW ef=400 | 1.000 | 1.000 | 27.2 | 12.5 |
+| Auto | 1.000 | 1.000 | 26.7 | 13.3 |
+
+Small tenant: 30 vectors.
+Large tenant: 3000 vectors.
+Short-result rate: 0 percent.
+Benchmark result: OK.
+
+These results describe one synthetic benchmark run.
+They do not guarantee perfect recall on production data.
+
+Auto selected ANN for the benchmark queries.
+Exact fallback was verified separately using fault injection.
+
+### Remaining limitations
+
+- Real Gemini API retrieval remains unverified.
+- Legacy HNSW under-returning remains probabilistic.
+- Large-scale concurrent retrieval has not been benchmarked.
+- The authenticated HTTP retrieval endpoint is deferred.
+- The integration CI workflow example remains unverified.
+
