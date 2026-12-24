@@ -260,3 +260,90 @@ def test_big_tenant_with_enough_data_uses_the_index_and_has_high_recall(crowded,
     truth = exact_truth(worker_conn, big.ws, big.cfg, queries, 10)
     point = recall_point(worker_conn, big.ws, big.cfg, queries, truth, top_k=10, label="auto", strategy="auto", exact_threshold=500)
     assert point.short_rate == 0.0 and point.recall >= 0.75  # HNSW builds are randomised: measured 0.85-0.95 across runs on this data
+
+
+def _plan(conn, ws, cfg, sql, q, force=True):
+    with tenant_tx(conn, ws):
+        if force:  # make the planner pick HNSW whenever it legally can
+            conn.execute("SELECT set_config('enable_seqscan','off',true), set_config('enable_sort','off',true), set_config('enable_bitmapscan','off',true)")
+        return "\n".join(r["QUERY PLAN"] for r in conn.execute("EXPLAIN " + sql, {"q": q, "ws": ws, "cfg": cfg, "limit": 5, "fetch": 15}).fetchall())
+
+
+def test_exact_query_cannot_use_the_hnsw_index_but_the_ann_query_can(crowded, worker_conn):
+    """The `+ 0` in the exact ORDER BY is what makes 'exact' exact. This guards against someone 'simplifying' it away."""
+    from evalrag_ai.retrieval.vector import _NEAREST, _ORDER_INDEX
+
+    small, _, queries = crowded
+    q = vector_literal(queries[0])
+    assert "hnsw" not in _plan(worker_conn, small.ws, small.cfg, _EXACT, q)
+    assert "hnsw" in _plan(worker_conn, small.ws, small.cfg, _NEAREST.format(order=_ORDER_INDEX), q)  # the test setup really exercises HNSW
+
+
+@pytest.fixture()
+def index_preferred(worker_conn):
+    """Session-level planner settings that make 'auto' take the HNSW path for a crowded tenant (otherwise fresh statistics may
+    steer the planner to a btree+sort plan, which is exact and would hide the logic under test)."""
+    worker_conn.execute("SET enable_sort = off; SET enable_seqscan = off; SET enable_bitmapscan = off")
+    yield
+    worker_conn.execute("RESET enable_sort; RESET enable_seqscan; RESET enable_bitmapscan")
+
+
+def test_auto_escalates_and_falls_back_when_the_index_returns_too_few(
+    crowded, worker_conn, monkeypatch
+):
+    """Force ANN under-returning while keeping the real exact search."""
+    from evalrag_ai.retrieval import vector
+
+    small, _, queries = crowded
+    original_run = vector._run
+    ann_attempts = []
+    exact_attempts = []
+
+    def controlled_run(*args, **kwargs):
+        if kwargs["exact"]:
+            exact_attempts.append(True)
+            return original_run(*args, **kwargs)
+
+        ann_attempts.append(kwargs["ef"])
+        return []
+
+    monkeypatch.setattr(vector, "_run", controlled_run)
+
+    res = vector_search(
+        worker_conn,
+        workspace_id=small.ws,
+        index_config_id=small.cfg,
+        query_vector=queries[0],
+        top_k=10,
+        exact_threshold=5,
+    )
+
+    assert len(res.hits) == 10
+    assert res.stats.strategy == "ann+exact-fallback"
+    assert res.stats.attempts == 4
+    assert res.stats.ef_search == 1000
+    assert ann_attempts == [200, 400, 800, 1000]
+    assert len(exact_attempts) == 1
+
+    exact = vector_search(
+        worker_conn,
+        workspace_id=small.ws,
+        index_config_id=small.cfg,
+        query_vector=queries[0],
+        top_k=10,
+        strategy="exact",
+    )
+
+    assert [h.chunk_id for h in res.hits] == [
+        h.chunk_id for h in exact.hits
+    ]
+
+
+
+def test_deleted_documents_are_dropped_on_the_index_path_too(crowded, worker_conn, owner, index_preferred):
+    small, _, queries = crowded
+    with tenant_tx(owner, small.ws):
+        owner.execute("UPDATE documents SET deleted_at = now() WHERE workspace_id = %s", (small.ws,))
+    for strategy in ("auto", "ann", "exact"):
+        res = vector_search(worker_conn, workspace_id=small.ws, index_config_id=small.cfg, query_vector=queries[0], top_k=10, exact_threshold=5, strategy=strategy)
+        assert res.hits == [], strategy
