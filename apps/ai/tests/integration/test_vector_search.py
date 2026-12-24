@@ -192,3 +192,71 @@ def test_a_blocked_search_times_out_cleanly_and_the_connection_stays_usable(toy,
         with pytest.raises(SearchTimeout):
             vector_search(worker_conn, workspace_id=t.ws, index_config_id=t.cfg, query_vector=vec, strategy="exact", timeout_ms=200)
     assert len(vector_search(worker_conn, workspace_id=t.ws, index_config_id=t.cfg, query_vector=vec, top_k=3).hits) == 3
+
+
+# ---- filtered recall on synthetic multi-tenant data ---------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def centers():
+    return make_centers(random.Random(11), 30, 768)
+
+
+@pytest.fixture()
+def crowded(seed, owner, centers):
+    """A small tenant (30 vectors) whose vectors sit inside the same clusters as 3,000 vectors of a big tenant."""
+    rng = random.Random(5)
+    small = seed.tenant(provider=PROVIDER, model=MODEL)
+    big = seed.tenant(provider=PROVIDER, model=MODEL)
+    seed_vectors(owner, big.ws, big.user, big.cfg, clustered_vectors(rng, centers, 3000, spread=0.15))
+    small_vecs = clustered_vectors(rng, centers, 30, spread=0.15)
+    seed_vectors(owner, small.ws, small.user, small.cfg, small_vecs)
+    owner.execute("ANALYZE chunk_embeddings")
+    queries = [v for v in small_vecs[:12]]
+    return small, big, queries
+
+
+@pytest.fixture()
+def legacy_hnsw(worker_conn, monkeypatch):
+    """Exercise filtered HNSW without modern iterative scanning."""
+    from evalrag_ai.retrieval import vector
+
+    monkeypatch.setattr(
+        vector, "supports_iterative_scan", lambda version: False
+    )
+
+    if vector._version_tuple(vector.pgvector_version(worker_conn)) >= (0, 8, 0):
+        worker_conn.execute("SET hnsw.iterative_scan = off")
+        try:
+            yield
+        finally:
+            worker_conn.execute("RESET hnsw.iterative_scan")
+    else:
+        yield
+
+
+def test_raw_hnsw_with_a_tenant_filter_can_return_too_few_rows(crowded, worker_conn, legacy_hnsw):
+    """The reason this module exists: the index looks at the whole table first and filters afterwards."""
+    small, _, queries = crowded
+    raw = [len(vector_search(worker_conn, workspace_id=small.ws, index_config_id=small.cfg, query_vector=q, top_k=10, strategy="ann", ef_search=40).hits) for q in queries]
+    assert min(raw) < 10, f"expected the raw index to under-return for a small tenant in a big table, got {raw}"
+
+
+def test_auto_never_returns_short_and_matches_exact(crowded, worker_conn):
+    small, _, queries = crowded
+    truth = exact_truth(worker_conn, small.ws, small.cfg, queries, 10)
+    assert all(len(t) == 10 for t in truth)
+    # exact_threshold=5 pushes this 30-vector scope onto the HNSW path, so the escalation and fallback logic is what is being tested
+    point = recall_point(worker_conn, small.ws, small.cfg, queries, truth, top_k=10, label="auto", strategy="auto", exact_threshold=5)
+    assert point.short_rate == 0.0 and point.mean_rows == 10
+    assert point.recall >= 0.99
+    one = vector_search(worker_conn, workspace_id=small.ws, index_config_id=small.cfg, query_vector=queries[0], top_k=10, exact_threshold=5)
+    assert one.stats.strategy in ("ann", "ann+exact-fallback") and one.stats.pgvector_version
+
+
+def test_big_tenant_with_enough_data_uses_the_index_and_has_high_recall(crowded, worker_conn, centers):
+    _, big, _ = crowded
+    rng = random.Random(99)
+    queries = clustered_vectors(rng, centers, 10, spread=0.15)
+    truth = exact_truth(worker_conn, big.ws, big.cfg, queries, 10)
+    point = recall_point(worker_conn, big.ws, big.cfg, queries, truth, top_k=10, label="auto", strategy="auto", exact_threshold=500)
+    assert point.short_rate == 0.0 and point.recall >= 0.75  # HNSW builds are randomised: measured 0.85-0.95 across runs on this data
