@@ -1,0 +1,157 @@
+name: Assay Integration CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ai-integration:
+    name: Python integration and chaos tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-postgres
+          POSTGRES_DB: assay
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d assay"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: assay
+      PGHOST: localhost
+      PGPORT: 5432
+      PGPASSWORD: ci-postgres
+      DB_OWNER_PASSWORD: ci-owner
+      DB_APP_PASSWORD: ci-app
+      DB_WORKER_PASSWORD: ci-worker
+      DATABASE_URL: postgresql://evalrag_app:ci-app@localhost:5432/assay
+      DATABASE_URL_OWNER: postgresql://evalrag_owner:ci-owner@localhost:5432/assay
+      DATABASE_URL_WORKER: postgresql://evalrag_worker:ci-worker@localhost:5432/assay
+      S3_BUCKET: assay-test
+      S3_ACCESS_KEY: test
+      S3_SECRET_KEY: test
+      S3_REGION: us-east-1
+      EMBEDDING_PROVIDER: fake
+      EMBEDDING_MODEL: fake-model
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify PostgreSQL availability
+        run: pg_isready -h localhost -p 5432 -U postgres -d assay
+
+      - name: Initialize database roles and extensions
+        run: sh db/init/001_roles.sh
+
+      - name: Verify pgvector extension
+        run: |
+          psql -U postgres -d assay -c \
+            "SELECT extname, extversion FROM pg_extension WHERE extname = 'vector';"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install Node dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Create temporary migration environment
+        run: |
+          printf 'DATABASE_URL_OWNER=%s\n' "$DATABASE_URL_OWNER" > .env
+          printf 'DATABASE_URL=%s\n' "$DATABASE_URL" >> .env
+          printf 'DATABASE_URL_WORKER=%s\n' "$DATABASE_URL_WORKER" >> .env
+
+      - name: Apply database migrations
+        run: pnpm db:migrate
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        working-directory: apps/ai
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          pip install pytest pytest-cov "moto[server]" reportlab
+
+      - name: Verify database connections
+        working-directory: apps/ai
+        run: |
+          python - <<'PY'
+          import os
+          import psycopg
+
+          for key in ("DATABASE_URL_OWNER", "DATABASE_URL_WORKER"):
+              with psycopg.connect(os.environ[key]) as conn:
+                  role = conn.execute("SELECT current_user").fetchone()[0]
+                  print(f"{key}: connected as {role}")
+          PY
+
+      - name: Run unit and integration tests
+        working-directory: apps/ai
+        run: |
+          python -m pytest -q -m "not chaos" \
+            --junitxml=integration-results.xml
+
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse("integration-results.xml").getroot()
+          cases = root.findall(".//testcase")
+          skipped = root.findall(".//testcase/skipped")
+
+          assert cases, "No tests executed"
+          assert not skipped, f"Unexpected skipped tests: {len(skipped)}"
+          print(f"Verified {len(cases)} tests with zero skips")
+          PY
+
+      - name: Run worker chaos recovery tests
+        working-directory: apps/ai
+        run: |
+          python -m pytest -q -m chaos tests/chaos \
+            --junitxml=chaos-results.xml
+
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse("chaos-results.xml").getroot()
+          cases = root.findall(".//testcase")
+          skipped = root.findall(".//testcase/skipped")
+
+          assert cases, "No chaos tests executed"
+          assert not skipped, f"Unexpected skipped chaos tests: {len(skipped)}"
+          print(f"Verified {len(cases)} chaos tests with zero skips")
+          PY
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-integration-test-results
+          path: apps/ai/*-results.xml
+          if-no-files-found: warn

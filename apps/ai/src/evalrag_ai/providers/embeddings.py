@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import math
 import random
+import re
 import struct
 import time
 from collections.abc import Callable
@@ -24,6 +25,8 @@ class EmbeddingProvider(Protocol):
     def model_key(self) -> str: ...
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
+
+    def embed_query(self, text: str) -> list[float]: ...
 
 
 def make_model_key(provider: str, model: str, dim: int) -> str:
@@ -67,6 +70,55 @@ class FakeEmbeddings:
             out.append(_l2(vec))
         return _check(out, len(texts), self.dimensions)
 
+    def embed_query(self, text: str) -> list[float]:
+        return self.embed_documents([text])[0]
+
+
+_TOKEN = re.compile(r"[a-z0-9]+")
+_STOPWORDS = frozenset("a an and are as at be by for from has have how in is it of on or that the this to was what when where which who why with".split())
+
+
+def _stem(tok: str) -> str:
+    """Tiny suffix stripper so 'vaccines' and 'vaccine' (or 'scheduled' and 'schedule') share a bucket. Not a real stemmer."""
+    for suffix in ("ing", "ed", "s"):
+        if len(tok) > len(suffix) + 3 and tok.endswith(suffix) and not tok.endswith("ss"):
+            return tok[: -len(suffix)]
+    return tok
+
+
+class HashingEmbeddings:
+    """Dev/test provider: a bag of hashed words. Texts that share words are close, so toy retrieval demos give sensible answers
+    without any API key. It is lexical, not semantic (no synonyms), and must never be used for real quality numbers."""
+
+    name = "hashing"
+
+    def __init__(self, model: str, dimensions: int = EMBEDDING_DIM) -> None:
+        self.model, self.dimensions = model, dimensions
+        self._fallback = FakeEmbeddings(model, dimensions)
+
+    @property
+    def model_key(self) -> str:
+        return make_model_key(self.name, self.model, self.dimensions)
+
+    def _vector(self, text: str) -> list[float]:
+        counts: dict[str, int] = {}
+        for tok in map(_stem, _TOKEN.findall(text.lower())):
+            if tok not in _STOPWORDS:
+                counts[tok] = counts.get(tok, 0) + 1
+        vec = [0.0] * self.dimensions
+        for tok, n in counts.items():
+            h = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest(), "little")
+            vec[h % self.dimensions] += (1.0 + math.log(n)) * (1.0 if (h >> 63) & 1 else -1.0)
+        if not any(vec):  # no usable words (for example only punctuation): fall back so the vector is never all zeros
+            return self._fallback.embed_documents([text])[0]
+        return _l2(vec)
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return _check([self._vector(t) for t in texts], len(texts), self.dimensions)
+
+    def embed_query(self, text: str) -> list[float]:
+        return self.embed_documents([text])[0]
+
 
 class GeminiEmbeddings:
     """Gemini Developer API `models/{model}:batchEmbedContents` over HTTPS.
@@ -107,13 +159,17 @@ class GeminiEmbeddings:
             vectors.extend(self._embed_batch(texts[i : i + self._batch]))
         return _check(vectors, len(texts), self.dimensions)
 
-    def _embed_batch(self, batch: list[str]) -> list[list[float]]:
+    def embed_query(self, text: str) -> list[float]:
+        """Questions use Gemini's RETRIEVAL_QUERY task type; stored chunks use RETRIEVAL_DOCUMENT. Same model, same vector space."""
+        return _check(self._embed_batch([text], task_type="RETRIEVAL_QUERY"), 1, self.dimensions)[0]
+
+    def _embed_batch(self, batch: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> list[list[float]]:
         body = {
             "requests": [
                 {
                     "model": f"models/{self.model}",
                     "content": {"parts": [{"text": t}]},
-                    "taskType": "RETRIEVAL_DOCUMENT",
+                    "taskType": task_type,
                     "outputDimensionality": self.dimensions,
                 }
                 for t in batch
@@ -161,8 +217,10 @@ def build_embedding_provider(settings: WorkerSettings) -> EmbeddingProvider:
     model = settings.embedding_model.strip()
     if provider == "fake":
         return FakeEmbeddings(model)
+    if provider == "hashing":
+        return HashingEmbeddings(model)
     if provider == "gemini":
         if settings.gemini_api_key is None:
             raise SettingsError("EMBEDDING_PROVIDER=gemini needs GEMINI_API_KEY (or GOOGLE_API_KEY) in the environment.")
         return GeminiEmbeddings(model, settings.gemini_api_key.get_secret_value(), batch_size=settings.embed_batch_size)
-    raise SettingsError(f"EMBEDDING_PROVIDER={provider!r} is not supported (supported: gemini, fake).")
+    raise SettingsError(f"EMBEDDING_PROVIDER={provider!r} is not supported (supported: gemini, fake, hashing).")
