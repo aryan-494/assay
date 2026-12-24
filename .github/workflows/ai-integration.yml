@@ -129,3 +129,29 @@ jobs:
           assert not skipped, f"Unexpected skipped tests: {len(skipped)}"
           print(f"Verified {len(cases)} tests with zero skips")
           PY
+
+      - name: Run worker chaos recovery tests
+        working-directory: apps/ai
+        run: |
+          python -m pytest -q -m chaos tests/chaos \
+            --junitxml=chaos-results.xml
+
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse("chaos-results.xml").getroot()
+          cases = root.findall(".//testcase")
+          skipped = root.findall(".//testcase/skipped")
+
+          assert cases, "No chaos tests executed"
+          assert not skipped, f"Unexpected skipped chaos tests: {len(skipped)}"
+          print(f"Verified {len(cases)} chaos tests with zero skips")
+          PY
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-integration-test-results
+          path: apps/ai/*-results.xml
+          if-no-files-found: warn
