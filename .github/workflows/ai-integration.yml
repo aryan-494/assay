@@ -86,3 +86,46 @@ jobs:
 
       - name: Apply database migrations
         run: pnpm db:migrate
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        working-directory: apps/ai
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          pip install pytest pytest-cov "moto[server]" reportlab
+
+      - name: Verify database connections
+        working-directory: apps/ai
+        run: |
+          python - <<'PY'
+          import os
+          import psycopg
+
+          for key in ("DATABASE_URL_OWNER", "DATABASE_URL_WORKER"):
+              with psycopg.connect(os.environ[key]) as conn:
+                  role = conn.execute("SELECT current_user").fetchone()[0]
+                  print(f"{key}: connected as {role}")
+          PY
+
+      - name: Run unit and integration tests
+        working-directory: apps/ai
+        run: |
+          python -m pytest -q -m "not chaos" \
+            --junitxml=integration-results.xml
+
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse("integration-results.xml").getroot()
+          cases = root.findall(".//testcase")
+          skipped = root.findall(".//testcase/skipped")
+
+          assert cases, "No tests executed"
+          assert not skipped, f"Unexpected skipped tests: {len(skipped)}"
+          print(f"Verified {len(cases)} tests with zero skips")
+          PY
