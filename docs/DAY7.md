@@ -197,4 +197,3 @@ Exact fallback was verified separately using fault injection.
 - Large-scale concurrent retrieval has not been benchmarked.
 - The authenticated HTTP retrieval endpoint is deferred.
 - The integration CI workflow example remains unverified.
-
