@@ -197,3 +197,24 @@ Exact fallback was verified separately using fault injection.
 - Large-scale concurrent retrieval has not been benchmarked.
 - The authenticated HTTP retrieval endpoint is deferred.
 - The integration CI workflow example remains unverified.
+
+## 12. Automated integration CI
+
+The repository includes a dedicated GitHub Actions integration workflow
+at `.github/workflows/ai-integration.yml`.
+
+The workflow provisions an isolated PostgreSQL database with pgvector,
+initializes database roles and extensions, applies the existing SQL
+migrations, and installs the Python package.
+
+It runs both the non-chaos and chaos test suites with database access.
+JUnit XML reports are checked to prevent silently skipped tests and
+are uploaded as workflow artifacts.
+
+The existing lightweight Python CI workflow is retained.
+
+CI uses disposable database credentials, mocked object storage,
+and fake embeddings. No Gemini API key or production secret is needed.
+
+The workflow configuration is pending its first GitHub Actions
+execution. Local test results are documented in section 11.
