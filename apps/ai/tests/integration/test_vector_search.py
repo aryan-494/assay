@@ -140,3 +140,55 @@ def test_other_recipes_in_the_same_workspace_do_not_mix(seed, toy, hdeps, retrie
     first = retriever.retrieve(t.ws, "carbonara", top_k=20)  # default recipe
     second = retriever.retrieve(t.ws, "carbonara", index_config_id=cfg2, top_k=20)
     assert len(first.hits) >= len(TOY) and [h.chunk_id for h in second.hits] == [new_id]
+
+
+def test_deleted_documents_disappear_and_do_not_shorten_results(toy, retriever, owner):
+    t, docs = toy
+    with tenant_tx(owner, t.ws):
+        owner.execute("UPDATE documents SET deleted_at = now() WHERE id = %s", (docs["carbonara.txt"],))
+    res = retriever.retrieve(t.ws, "carbonara eggs pecorino guanciale", top_k=5)
+    assert "carbonara.txt" not in {h.filename for h in res.hits} and len(res.hits) == 5
+
+
+def test_embedder_must_match_the_recipe(toy, worker_conn):
+    t, _ = toy
+    with pytest.raises(EmbeddingModelMismatch) as e:
+        VectorRetriever(worker_conn, FakeEmbeddings("fake-model")).retrieve(t.ws, "anything")
+    assert "hashing:hash-768:768" in str(e.value)
+
+
+@pytest.mark.parametrize("question", ["", "   ", "x" * 8001])
+def test_bad_questions_are_rejected(toy, retriever, question):
+    with pytest.raises(InvalidQuery):
+        retriever.retrieve(toy[0].ws, question)
+
+
+@pytest.mark.parametrize("k", [0, -1, 201])
+def test_top_k_is_bounded(toy, retriever, k):
+    with pytest.raises(InvalidQuery):
+        retriever.retrieve(toy[0].ws, "carbonara", top_k=k)
+
+
+@pytest.mark.parametrize("bad", [[0.0] * 768, [1.0] * 767, [float("nan")] + [0.1] * 767, [float("inf")] + [0.1] * 767])
+def test_bad_vectors_are_rejected_before_touching_the_database(toy, worker_conn, bad):
+    t, _ = toy
+    with pytest.raises(InvalidQuery):
+        vector_search(worker_conn, workspace_id=t.ws, index_config_id=t.cfg, query_vector=bad)
+
+
+def test_no_default_recipe_is_a_clear_error(seed, retriever, owner):
+    t = seed.tenant()
+    with tenant_tx(owner, t.ws):
+        owner.execute("UPDATE index_configs SET is_default = false WHERE workspace_id = %s", (t.ws,))
+    with pytest.raises(IndexConfigNotFound):
+        retriever.retrieve(t.ws, "hello")
+
+
+def test_a_blocked_search_times_out_cleanly_and_the_connection_stays_usable(toy, worker_conn, owner):
+    t, _ = toy
+    vec = HashingEmbeddings(MODEL).embed_query("carbonara")
+    with owner.transaction():
+        owner.execute("LOCK TABLE chunk_embeddings IN ACCESS EXCLUSIVE MODE")  # the search has to wait for this
+        with pytest.raises(SearchTimeout):
+            vector_search(worker_conn, workspace_id=t.ws, index_config_id=t.cfg, query_vector=vec, strategy="exact", timeout_ms=200)
+    assert len(vector_search(worker_conn, workspace_id=t.ws, index_config_id=t.cfg, query_vector=vec, top_k=3).hits) == 3
