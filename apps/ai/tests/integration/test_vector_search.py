@@ -103,3 +103,40 @@ def test_top_k_larger_than_corpus_returns_everything_once(toy, retriever, owner)
     n_chunks = _count(owner, t)
     res = retriever.retrieve(t.ws, "anything about food", top_k=50)
     assert len(res.hits) == n_chunks and len({h.chunk_id for h in res.hits}) == n_chunks >= len(TOY)
+
+
+def test_other_tenants_never_appear(seed, toy, hdeps, retriever, worker_conn):
+    st, deps = hdeps
+    t, _ = toy
+    other = seed.tenant(provider=PROVIDER, model=MODEL)
+    for name, text in TOY.items():
+        seed.document(other, text.encode(), filename=name)
+    assert run_worker(st, deps, once=True, worker_id="w-other", workspace_ids=[other.ws]) == len(TOY)
+    mine = {h.chunk_id for h in retriever.retrieve(t.ws, "tenant rows policy", top_k=20).hits}
+    theirs = {h.chunk_id for h in retriever.retrieve(other.ws, "tenant rows policy", top_k=20).hits}
+    assert mine and theirs and not (mine & theirs)
+    with pytest.raises(IndexConfigNotFound):  # another workspace's recipe looks exactly like a missing one
+        retriever.retrieve(t.ws, "tenant rows policy", index_config_id=other.cfg)
+
+
+def test_other_recipes_in_the_same_workspace_do_not_mix(seed, toy, hdeps, retriever, owner):
+    st, deps = hdeps
+    t, _ = toy
+    with tenant_tx(owner, t.ws):
+        cfg2 = owner.execute(
+            """INSERT INTO index_configs (workspace_id, name, chunk_strategy, chunk_size, chunk_overlap, embedding_provider, embedding_model,
+                                          embedding_dim, config_hash) VALUES (%s, 'second', 'recursive', 128, 20, %s, %s, 768, gen_random_bytes(32)) RETURNING id""".replace(
+                "gen_random_bytes(32)", "sha256(convert_to(gen_random_uuid()::text, 'UTF8'))"),
+            (t.ws, PROVIDER, MODEL),
+        ).fetchone()["id"]
+        chunk = owner.execute("SELECT id, document_id, content, content_sha256, token_count, char_start, char_end FROM chunks WHERE workspace_id = %s LIMIT 1", (t.ws,)).fetchone()
+        new_id = owner.execute(
+            """INSERT INTO chunks (workspace_id, document_id, index_config_id, ordinal, content, content_sha256, token_count, char_start, char_end)
+               VALUES (%s, %s, %s, 0, %s, %s, %s, %s, %s) RETURNING id""",
+            (t.ws, chunk["document_id"], cfg2, chunk["content"], chunk["content_sha256"], chunk["token_count"], chunk["char_start"], chunk["char_end"]),
+        ).fetchone()["id"]
+        owner.execute("INSERT INTO chunk_embeddings (chunk_id, workspace_id, index_config_id, embedding) VALUES (%s, %s, %s, %s)",
+                      (new_id, t.ws, cfg2, vector_literal(HashingEmbeddings(MODEL).embed_query(chunk["content"]))))
+    first = retriever.retrieve(t.ws, "carbonara", top_k=20)  # default recipe
+    second = retriever.retrieve(t.ws, "carbonara", index_config_id=cfg2, top_k=20)
+    assert len(first.hits) >= len(TOY) and [h.chunk_id for h in second.hits] == [new_id]
