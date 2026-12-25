@@ -1,0 +1,16 @@
+[
+  {
+    "question": "How do I get a refund?",
+    "relevant": ["refund-policy.pdf"]
+  },
+  {
+    "question": "What does error E-4417 mean?",
+    "relevant": ["troubleshooting.md"]
+  },
+  {
+    "question": "What is the account recovery procedure?",
+    "relevant_document_ids": [
+      "00000000-0000-4000-8000-000000000001"
+    ]
+  }
+]
