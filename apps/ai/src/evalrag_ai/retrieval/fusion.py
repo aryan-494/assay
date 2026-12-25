@@ -6,7 +6,7 @@ An item missing from a list simply contributes nothing for that list. Pure funct
 """
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from math import isfinite
 from typing import Generic, TypeVar
@@ -24,6 +24,23 @@ class Fused(Generic[K]):
     ranks: Mapping[str, int] = field(default_factory=dict)  # list name -> 1-based rank, only for lists that contain the item
 
 
+def validate_rrf_options(
+    k: int,
+    weights: Mapping[str, float] | None,
+    ranking_names: Iterable[str],
+) -> dict[str, float]:
+    """Validate ranking configuration before retrieval begins."""
+    if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+        raise InvalidQuery("The RRF constant k must be a positive integer.")
+    weights = dict(weights or {})
+    if any(not isfinite(w) or w < 0 for w in weights.values()):
+        raise InvalidQuery("RRF weights must be finite and non-negative.")
+    names = tuple(ranking_names)
+    if names and not any(weights.get(name, 1.0) > 0 for name in names):
+        raise InvalidQuery("At least one ranking must have a positive weight.")
+    return weights
+
+
 def rrf(rankings: Mapping[str, Sequence[K]], *, k: int = RRF_K, weights: Mapping[str, float] | None = None) -> list[Fused[K]]:
     """Fuse `rankings` (list name -> items best first). Duplicates inside one list count once, preserving first-occurrence order.
     Zero-weight rankings are ignored entirely.
@@ -31,13 +48,7 @@ def rrf(rankings: Mapping[str, Sequence[K]], *, k: int = RRF_K, weights: Mapping
     Order of the result: higher score first; ties go to the item with the best single rank, then to a stable text order, so the
     output never depends on dict or set ordering.
     """
-    if isinstance(k, bool) or not isinstance(k, int) or k < 1:
-        raise InvalidQuery("The RRF constant k must be a positive integer.")
-    weights = dict(weights or {})
-    if any(not isfinite(w) or w < 0 for w in weights.values()):
-        raise InvalidQuery("RRF weights must be finite and non-negative.")
-    if rankings and not any(weights.get(name, 1.0) > 0 for name in rankings):
-        raise InvalidQuery("At least one ranking must have a positive weight.")
+    weights = validate_rrf_options(k, weights, rankings)
     scores: dict[K, float] = {}
     ranks: dict[K, dict[str, int]] = {}
     for name in sorted(rankings):
