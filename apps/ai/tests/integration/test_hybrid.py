@@ -154,3 +154,93 @@ def test_deleted_documents_are_excluded_in_every_mode(
         )
 
         assert "refunds.txt" not in names(result)
+
+
+def test_recipes_are_isolated_within_the_same_workspace(
+    corpus, seed, settings, s3, owner, retriever
+):
+    import secrets
+
+    with tenant_tx(owner, corpus.ws):
+        alternate_cfg = owner.execute(
+            """
+            INSERT INTO index_configs (
+                workspace_id,
+                name,
+                chunk_strategy,
+                chunk_size,
+                chunk_overlap,
+                embedding_provider,
+                embedding_model,
+                embedding_dim,
+                config_hash,
+                is_default
+            )
+            VALUES (
+                %s, 'alternate recipe', 'recursive',
+                256, 40, %s, %s, 768, %s, false
+            )
+            RETURNING id
+            """,
+            (
+                corpus.ws,
+                PROVIDER,
+                MODEL,
+                secrets.token_bytes(32),
+            ),
+        ).fetchone()["id"]
+
+    alternate_tenant = type(corpus)(
+        corpus.ws,
+        corpus.user,
+        alternate_cfg,
+    )
+
+    alternate_doc, _ = seed.document(
+        alternate_tenant,
+        b"Alternate refund policy for purchases and billing requests.",
+        filename="alternate-refunds.txt",
+    )
+
+    st = settings.model_copy(
+        update={
+            "embedding_provider": PROVIDER,
+            "embedding_model": MODEL,
+        }
+    )
+
+    assert run_worker(
+        st,
+        Deps(st, s3, ConceptEmbeddings(MODEL)),
+        once=True,
+        worker_id="w-alternate-recipe",
+        workspace_ids=[corpus.ws],
+    ) == 1
+
+    for mode in ("vector", "fts", "hybrid"):
+        default_result = retriever.retrieve(
+            corpus.ws,
+            "refund",
+            mode=mode,
+            top_k=20,
+        )
+
+        alternate_result = retriever.retrieve(
+            corpus.ws,
+            "refund",
+            mode=mode,
+            index_config_id=alternate_cfg,
+            top_k=20,
+        )
+
+        assert "refunds.txt" in names(default_result)
+
+        assert all(
+            hit.document_id != alternate_doc
+            for hit in default_result.hits
+        )
+
+        assert {
+            hit.document_id
+            for hit in alternate_result.hits
+        } == {alternate_doc}
