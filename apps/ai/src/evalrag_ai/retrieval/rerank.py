@@ -16,7 +16,7 @@ from uuid import UUID
 from evalrag_ai.retrieval.errors import InvalidQuery, RetrievalError
 from evalrag_ai.retrieval.fts import MAX_QUERY_CHARS
 from evalrag_ai.retrieval.hybrid import MODES, HybridRetriever, Mode
-from evalrag_ai.retrieval.hybrid_types import HybridStats, RetrievedChunk
+from evalrag_ai.retrieval.hybrid_types import HybridResult, HybridStats, RetrievedChunk
 from evalrag_ai.retrieval.vector import MAX_TOP_K
 
 DEFAULT_POOL = 50
@@ -84,6 +84,12 @@ class RerankResult:
     stats: RerankStats
 
 
+@dataclass(frozen=True, slots=True)
+class RerankPair:
+    baseline: RerankResult
+    reranked: RerankResult
+
+
 def validate_scores(scores: object, expected: int) -> list[float]:
     """Accept only one finite numeric score per passage."""
     if not isinstance(scores, Sequence) or isinstance(
@@ -138,10 +144,9 @@ class RerankingRetriever:
         max_passage_chars = _positive_int(max_passage_chars, "max_passage_chars")
         self._hybrid, self._reranker, self._pool, self._max_chars = hybrid, reranker, pool, max_passage_chars
 
-    def retrieve(
-        self, workspace_id: UUID, question: str, *, mode: Mode = "hybrid", top_k: int = 5, candidates: int = 50, pool: int | None = None,
-        index_config_id: UUID | None = None, rerank: bool = False,
-    ) -> RerankResult:
+    def _validate_request(
+        self, question, mode, top_k, candidates, pool, rerank
+    ):
         if mode not in MODES:
             raise InvalidQuery("Invalid retrieval mode.")
 
@@ -184,22 +189,175 @@ class RerankingRetriever:
             ):
                 raise RerankError("Invalid reranker provider contract.")
 
+        return question, top_k, candidates, pool_req, model_id
+
+    def retrieve(
+        self,
+        workspace_id: UUID,
+        question: str,
+        *,
+        mode: Mode = "hybrid",
+        top_k: int = 5,
+        candidates: int = 50,
+        pool: int | None = None,
+        index_config_id: UUID | None = None,
+        rerank: bool = False,
+    ) -> RerankResult:
+        question, top_k, candidates, pool_req, model_id = (
+            self._validate_request(
+                question, mode, top_k, candidates, pool, rerank
+            )
+        )
+
         started = time.perf_counter()
 
-        if not rerank:  # exactly the Day 8 behaviour and cut-off
-            res = self._hybrid.retrieve(workspace_id, question, mode=mode, top_k=top_k, candidates=candidates, index_config_id=index_config_id)
-            hits = [RerankedChunk(h.rank, h, h.rank, None, 0) for h in res.hits]
-            total = round((time.perf_counter() - started) * 1000, 2)
-            return RerankResult(hits, RerankStats(False, None, mode, top_k, top_k, len(res.hits), 0, 0, 0, res.stats.elapsed_ms, 0.0, total, res.stats, pool_configured=pool_req, max_passage_chars=self._max_chars))
+        if not rerank:
+            res = self._hybrid.retrieve(
+                workspace_id,
+                question,
+                mode=mode,
+                top_k=top_k,
+                candidates=candidates,
+                index_config_id=index_config_id,
+            )
 
-        # the pool must be fetched BEFORE truncation: ask for `wanted` results, never just `top_k`
+            return self._baseline_result(
+                res, mode, top_k, pool_req, top_k, started
+            )
+
+        res, wanted = self._fetch_pool(
+            workspace_id,
+            question,
+            mode,
+            top_k,
+            candidates,
+            pool_req,
+            index_config_id,
+        )
+
+        return self._rerank_pool(
+            res, question, mode, top_k,
+            pool_req, wanted, model_id, started,
+        )
+
+    def compare(
+        self,
+        workspace_id: UUID,
+        question: str,
+        *,
+        mode: Mode = "hybrid",
+        top_k: int = 5,
+        candidates: int = 50,
+        pool: int | None = None,
+        index_config_id: UUID | None = None,
+    ) -> RerankPair:
+        """Compare both rankings using one shared retrieval operation."""
+        question, top_k, candidates, pool_req, model_id = (
+            self._validate_request(
+                question, mode, top_k, candidates, pool, True
+            )
+        )
+
+        started = time.perf_counter()
+
+        res, wanted = self._fetch_pool(
+            workspace_id,
+            question,
+            mode,
+            top_k,
+            candidates,
+            pool_req,
+            index_config_id,
+        )
+
+        baseline = self._baseline_result(
+            res, mode, top_k, pool_req, wanted, started
+        )
+
+        reranked = self._rerank_pool(
+            res, question, mode, top_k,
+            pool_req, wanted, model_id, started,
+        )
+
+        return RerankPair(baseline, reranked)
+
+    def _fetch_pool(
+        self, workspace_id, question, mode, top_k,
+        candidates, pool_req, index_config_id,
+    ):
         wanted = max(pool_req, top_k)
-        res = self._hybrid.retrieve(workspace_id, question, mode=mode, top_k=wanted, candidates=max(candidates, wanted), index_config_id=index_config_id)
-        pool_hits = res.hits
-        passages = [h.content[: self._max_chars] for h in pool_hits]
-        truncated = sum(len(h.content) > self._max_chars for h in pool_hits)
 
-        t0 = time.perf_counter()
+        res = self._hybrid.retrieve(
+            workspace_id,
+            question,
+            mode=mode,
+            top_k=wanted,
+            candidates=max(candidates, wanted),
+            index_config_id=index_config_id,
+        )
+
+        return res, wanted
+
+    def _baseline_result(
+        self,
+        res: HybridResult,
+        mode,
+        top_k,
+        pool_req,
+        wanted,
+        started,
+    ) -> RerankResult:
+        hits = [
+            RerankedChunk(h.rank, h, h.rank, None, 0)
+            for h in res.hits[:top_k]
+        ]
+
+        stats = RerankStats(
+            reranked=False,
+            model=None,
+            mode=mode,
+            top_k=top_k,
+            pool_requested=wanted,
+            pool_received=len(res.hits),
+            scored=0,
+            truncated_passages=0,
+            moved=0,
+            retrieval_ms=res.stats.elapsed_ms,
+            rerank_ms=0.0,
+            total_ms=round(
+                (time.perf_counter() - started) * 1000, 2
+            ),
+            hybrid=res.stats,
+            pool_configured=pool_req,
+            max_passage_chars=self._max_chars,
+        )
+
+        return RerankResult(hits, stats)
+
+    def _rerank_pool(
+        self,
+        res: HybridResult,
+        question,
+        mode,
+        top_k,
+        pool_req,
+        wanted,
+        model_id,
+        started,
+    ) -> RerankResult:
+        stage_started = time.perf_counter()
+
+        pool_hits = res.hits
+        passages = [
+            hit.content[:self._max_chars]
+            for hit in pool_hits
+        ]
+
+        truncated = sum(
+            len(hit.content) > self._max_chars
+            for hit in pool_hits
+        )
+
         model_init_ms = 0.0
         scoring_ms = 0.0
         scores = []
@@ -209,24 +367,58 @@ class RerankingRetriever:
 
             score_started = time.perf_counter()
             scores = self._score(question, passages)
+
             scoring_ms = round(
                 (time.perf_counter() - score_started) * 1000,
                 2,
             )
 
-        # higher score first; ties keep the hybrid order (stable and deterministic)
-        order = sorted(range(len(pool_hits)), key=lambda i: (-scores[i], i))[:top_k]
-        hits = [RerankedChunk(pos, pool_hits[i], i + 1, scores[i], (i + 1) - pos) for pos, i in enumerate(order, start=1)]
-        rerank_ms = round((time.perf_counter() - t0) * 1000, 2)
-        total = round((time.perf_counter() - started) * 1000, 2)
+        order = sorted(
+            range(len(pool_hits)),
+            key=lambda i: (-scores[i], i),
+        )[:top_k]
+
+        hits = [
+            RerankedChunk(
+                rank=position,
+                chunk=pool_hits[i],
+                hybrid_rank=pool_hits[i].rank,
+                rerank_score=scores[i],
+                rank_delta=pool_hits[i].rank - position,
+            )
+            for position, i in enumerate(order, start=1)
+        ]
+
+        rerank_ms = round(
+            (time.perf_counter() - stage_started) * 1000,
+            2,
+        )
+
+        total_ms = round(
+            (time.perf_counter() - started) * 1000,
+            2,
+        )
+
         stats = RerankStats(
-            True, model_id, mode, top_k, wanted, len(pool_hits), len(scores), truncated, sum(h.rank_delta != 0 for h in hits),
-            res.stats.elapsed_ms, rerank_ms, total, res.stats,
+            reranked=True,
+            model=model_id,
+            mode=mode,
+            top_k=top_k,
+            pool_requested=wanted,
+            pool_received=len(pool_hits),
+            scored=len(scores),
+            truncated_passages=truncated,
+            moved=sum(hit.rank_delta != 0 for hit in hits),
+            retrieval_ms=res.stats.elapsed_ms,
+            rerank_ms=rerank_ms,
+            total_ms=total_ms,
+            hybrid=res.stats,
             pool_configured=pool_req,
             max_passage_chars=self._max_chars,
             model_init_ms=model_init_ms,
             scoring_ms=scoring_ms,
         )
+
         return RerankResult(hits, stats)
 
     def _prepare(self) -> float:
