@@ -351,3 +351,114 @@ def test_initialization_failure_is_redacted():
 
     assert "private initialization detail" not in str(exc.value)
     assert exc.value.__suppress_context__
+
+
+def test_comparison_retrieves_once_and_reuses_same_candidate_pool():
+    scorer = ScriptedReranker([
+        1, 8, 3, 4, 5, 6, 7, 2, 0, 9
+    ])
+
+    retriever, hybrid = rr(scorer, n=10, pool=10)
+
+    pair = retriever.compare(
+        WS,
+        "question",
+        top_k=3,
+        candidates=5,
+    )
+
+    assert len(hybrid.calls) == 1
+    assert scorer.calls == 1
+
+    assert [h.filename for h in pair.baseline.hits] == [
+        "d1.txt", "d2.txt", "d3.txt"
+    ]
+
+    assert [h.filename for h in pair.reranked.hits] == [
+        "d10.txt", "d2.txt", "d7.txt"
+    ]
+
+    assert pair.baseline.hits[1].chunk is pair.reranked.hits[1].chunk
+
+    assert pair.baseline.stats.hybrid is pair.reranked.stats.hybrid
+
+    assert pair.baseline.stats.pool_received == 10
+    assert pair.reranked.stats.scored == 10
+
+
+def test_equal_scores_preserve_paired_baseline_exactly():
+    retriever, _ = rr(ConstantReranker(), n=10, pool=10)
+
+    pair = retriever.compare(WS, "question", top_k=3)
+
+    assert [
+        h.chunk.chunk_id for h in pair.baseline.hits
+    ] == [
+        h.chunk.chunk_id for h in pair.reranked.hits
+    ]
+
+    assert pair.reranked.stats.moved == 0
+
+
+def test_comparison_widens_pool_to_top_k():
+    retriever, hybrid = rr(ConstantReranker(), n=10, pool=2)
+
+    pair = retriever.compare(
+        WS,
+        "question",
+        top_k=6,
+        candidates=3,
+    )
+
+    assert hybrid.calls == [{
+        "mode": "hybrid",
+        "top_k": 6,
+        "candidates": 6,
+    }]
+
+    assert pair.baseline.stats.pool_configured == 2
+    assert pair.reranked.stats.pool_requested == 6
+
+
+def test_comparison_requires_a_reranker_before_database_access():
+    hybrid = FakeHybrid()
+    retriever = RerankingRetriever(hybrid)
+
+    with pytest.raises(InvalidQuery):
+        retriever.compare(WS, "question")
+
+    assert hybrid.calls == []
+
+
+def test_comparison_skips_model_for_empty_pool():
+    scorer = ScriptedReranker([])
+    retriever, hybrid = rr(scorer, n=0)
+
+    pair = retriever.compare(WS, "question")
+
+    assert len(hybrid.calls) == 1
+    assert scorer.calls == 0
+    assert pair.baseline.hits == []
+    assert pair.reranked.hits == []
+
+
+def test_comparison_does_not_hide_scoring_failure():
+    scorer = BrokenReranker(
+        result=lambda n: [float("nan")] * n
+    )
+
+    retriever, hybrid = rr(scorer)
+
+    with pytest.raises(RerankError):
+        retriever.compare(WS, "question")
+
+    assert len(hybrid.calls) == 1
+
+
+def test_comparison_validates_options_before_retrieval():
+    retriever, hybrid = rr(ConstantReranker())
+
+    with pytest.raises(InvalidQuery):
+        retriever.compare(WS, "question", candidates=0)
+
+    assert hybrid.calls == []
