@@ -74,6 +74,8 @@ class RerankStats:
     hybrid: HybridStats
     pool_configured: int = DEFAULT_POOL
     max_passage_chars: int = MAX_PASSAGE_CHARS
+    model_init_ms: float = 0.0
+    scoring_ms: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,20 +200,60 @@ class RerankingRetriever:
         truncated = sum(len(h.content) > self._max_chars for h in pool_hits)
 
         t0 = time.perf_counter()
-        scores = self._score(question, passages) if passages else []
-        rerank_ms = round((time.perf_counter() - t0) * 1000, 2)
+        model_init_ms = 0.0
+        scoring_ms = 0.0
+        scores = []
+
+        if passages:
+            model_init_ms = self._prepare()
+
+            score_started = time.perf_counter()
+            scores = self._score(question, passages)
+            scoring_ms = round(
+                (time.perf_counter() - score_started) * 1000,
+                2,
+            )
 
         # higher score first; ties keep the hybrid order (stable and deterministic)
         order = sorted(range(len(pool_hits)), key=lambda i: (-scores[i], i))[:top_k]
         hits = [RerankedChunk(pos, pool_hits[i], i + 1, scores[i], (i + 1) - pos) for pos, i in enumerate(order, start=1)]
+        rerank_ms = round((time.perf_counter() - t0) * 1000, 2)
         total = round((time.perf_counter() - started) * 1000, 2)
         stats = RerankStats(
             True, model_id, mode, top_k, wanted, len(pool_hits), len(scores), truncated, sum(h.rank_delta != 0 for h in hits),
             res.stats.elapsed_ms, rerank_ms, total, res.stats,
             pool_configured=pool_req,
             max_passage_chars=self._max_chars,
+            model_init_ms=model_init_ms,
+            scoring_ms=scoring_ms,
         )
         return RerankResult(hits, stats)
+
+    def _prepare(self) -> float:
+        """Optional provider initialization contract, returning milliseconds."""
+        try:
+            prepare = getattr(self._reranker, "prepare", None)
+
+            if prepare is None:
+                return 0.0
+
+            if not callable(prepare):
+                raise RerankError("Invalid reranker preparation contract.")
+
+            elapsed = validate_scores([prepare()], 1)[0]
+
+            if elapsed < 0:
+                raise RerankError("Invalid model initialization timing.")
+
+            return round(elapsed, 2)
+
+        except RerankError:
+            raise
+
+        except Exception as exc:
+            raise RerankError(
+                f"Reranker initialization failed ({type(exc).__name__})."
+            ) from None
 
     def _score(self, question: str, passages: list[str]) -> list[float]:
         try:
