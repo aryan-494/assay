@@ -261,3 +261,93 @@ def test_invalid_provider_contract_is_rejected_before_retrieval():
         retriever.retrieve(WS, "question", rerank=True)
 
     assert hybrid.calls == []
+
+
+def test_cold_and_warm_model_timings_are_recorded_separately():
+    import time
+
+    from evalrag_ai.retrieval.cross_encoder import CrossEncoderReranker
+
+    class FakeModel:
+        def predict(self, pairs, **kwargs):
+            time.sleep(0.01)
+            return [0.5] * len(pairs)
+
+    def loader(*args, **kwargs):
+        time.sleep(0.02)
+        return FakeModel()
+
+    scorer = CrossEncoderReranker(loader=loader)
+    retriever, _ = rr(scorer, n=5, pool=5)
+
+    cold = retriever.retrieve(WS, "question", rerank=True)
+    warm = retriever.retrieve(WS, "question", rerank=True)
+
+    assert cold.stats.model_init_ms >= 15.0
+    assert warm.stats.model_init_ms == 0.0
+
+    assert cold.stats.scoring_ms >= 5.0
+    assert warm.stats.scoring_ms >= 5.0
+
+    assert cold.stats.rerank_ms >= cold.stats.model_init_ms
+    assert cold.stats.rerank_ms >= cold.stats.scoring_ms
+    assert cold.stats.total_ms >= cold.stats.rerank_ms
+
+
+@pytest.mark.parametrize("enabled,count", [
+    (False, 10),
+    (True, 0),
+])
+def test_disabled_or_empty_reranking_never_initializes_model(
+    enabled, count
+):
+    class UnusedProvider(ConstantReranker):
+        def prepare(self):
+            pytest.fail("Model initialization should not happen")
+
+        def score(self, query, passages):
+            pytest.fail("Model scoring should not happen")
+
+    retriever, _ = rr(UnusedProvider(), n=count)
+
+    result = retriever.retrieve(
+        WS,
+        "question",
+        rerank=enabled,
+    )
+
+    assert result.stats.model_init_ms == 0.0
+    assert result.stats.scoring_ms == 0.0
+
+
+@pytest.mark.parametrize("value", [
+    -1,
+    float("nan"),
+    float("inf"),
+    True,
+    "invalid",
+    None,
+])
+def test_invalid_initialization_timings_are_rejected(value):
+    class BadTimingProvider(ConstantReranker):
+        def prepare(self):
+            return value
+
+    retriever, _ = rr(BadTimingProvider())
+
+    with pytest.raises(RerankError):
+        retriever.retrieve(WS, "question", rerank=True)
+
+
+def test_initialization_failure_is_redacted():
+    class FailingProvider(ConstantReranker):
+        def prepare(self):
+            raise RuntimeError("private initialization detail")
+
+    retriever, _ = rr(FailingProvider())
+
+    with pytest.raises(RerankError) as exc:
+        retriever.retrieve(WS, "question", rerank=True)
+
+    assert "private initialization detail" not in str(exc.value)
+    assert exc.value.__suppress_context__
