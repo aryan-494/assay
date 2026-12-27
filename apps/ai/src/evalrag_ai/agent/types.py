@@ -72,3 +72,59 @@ class ContextRetriever(Protocol):
         index_config_id: UUID,
     ) -> list[ContextChunk]:
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class AnswerStats:
+    retrieved: int = 0
+    context_chunks: int = 0
+    context_chars: int = 0
+    truncated_passages: int = 0
+
+    retrieval_ms: float = 0.0
+    evidence_ms: float = 0.0
+    generation_ms: float = 0.0
+    first_token_ms: float | None = None
+    total_ms: float = 0.0
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    provider: str | None = None
+    model: str | None = None
+    prompt_version: str = "v1"
+
+    generation_attempted: bool = False
+    run_recorded: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AnswerResult:
+    run_id: UUID
+    answer: str
+    citations: tuple[Citation, ...]
+    refused: bool
+    refusal_reason: str | None
+    truncated: bool
+    invalid_markers: tuple[int, ...]
+    malformed_markers: int
+    stats: AnswerStats
+
+
+@dataclass(frozen=True, slots=True)
+class AnswerEvent:
+    kind: str
+    run_id: UUID
+
+    node: str | None = None
+    status: str | None = None
+
+    text: str | None = None
+    provisional: bool = False
+
+    result: AnswerResult | None = None
+
+    code: str | None = None
+    message: str | None = None
+
+    elapsed_ms: float | None = None
