@@ -88,27 +88,72 @@ class BudgetExhausted(Exception):
 class Budget:
     """Mutable counters for one run."""
 
-    def __init__(self, limits: AgenticLimits) -> None:
+    def __init__(
+        self,
+        limits: AgenticLimits,
+        *,
+        verify_limits=None,
+    ) -> None:
         self.limits = limits
+        self.verify_limits = verify_limits
         self.rounds = 0
-        self.llm_calls = 0
+        self.llm_calls = 0  # classify, rewrite, grade (+ repairs)
         self.repairs = 0
         self.graded = 0
         self.queries: set[str] = set()
+
+        # Only used when verification is enabled.
+        self.generation_calls = 0
+        self.verify_calls = 0
+        self.regenerations = 0
 
     @property
     def retries_used(self) -> int:
         return max(0, self.rounds - 1)
 
-    def calls_left_for_utility(self) -> int:
-        """Calls available to utility nodes; generation is reserved."""
+    @property
+    def generation_reserve(self) -> int:
+        """Calls held back for the first answer: one generation, plus
+        one verification when verification is enabled."""
 
-        return max(
-            0, self.limits.max_llm_calls - 1 - self.llm_calls
+        return 2 if self.verify_limits is not None else 1
+
+    @property
+    def total_calls(self) -> int:
+        return (
+            self.llm_calls
+            + self.generation_calls
+            + self.verify_calls
         )
 
-    def reserve_call(self, *, repair: bool = False) -> None:
-        if self.calls_left_for_utility() < 1:
+    def calls_left_for_utility(self) -> int:
+        """Calls available to utility nodes; the first generation (and
+        its verification) is reserved."""
+
+        if self.generation_calls or self.verify_calls:
+            return 0
+
+        return max(
+            0,
+            self.limits.max_llm_calls
+            - self.generation_reserve
+            - self.llm_calls,
+        )
+
+    def reserve_call(
+        self, *, repair: bool = False, purpose: str = "utility"
+    ) -> None:
+        if purpose not in ("utility", "classify", "rewrite", "grade", "verify"):
+            raise BudgetExhausted()
+
+        if purpose == "verify":
+            if (
+                self.verify_limits is None
+                or self.generation_calls == 0
+                or self.total_calls + 1 > self.limits.max_llm_calls
+            ):
+                raise BudgetExhausted()
+        elif self.calls_left_for_utility() < 1:
             raise BudgetExhausted()
 
         if repair:
@@ -117,7 +162,37 @@ class Budget:
 
             self.repairs += 1
 
-        self.llm_calls += 1
+        if purpose == "verify":
+            self.verify_calls += 1
+        else:
+            self.llm_calls += 1
+
+    def can_regenerate(self) -> bool:
+        """Another draft needs a generation call and its verification,
+        and must stay within the regeneration cap."""
+
+        return (
+            self.verify_limits is not None
+            and self.generation_calls > 0
+            and self.regenerations
+            < self.verify_limits.max_regenerations
+            and self.total_calls + 2 <= self.limits.max_llm_calls
+        )
+
+    def reserve_generation(self) -> None:
+        if self.verify_limits is None:
+            return
+
+        if self.total_calls + 2 > self.limits.max_llm_calls:
+            raise BudgetExhausted()
+
+        if self.generation_calls > 0:
+            if not self.can_regenerate():
+                raise BudgetExhausted()
+
+            self.regenerations += 1
+
+        self.generation_calls += 1
 
     def queries_left(self) -> int:
         return max(

@@ -84,7 +84,7 @@ def test_every_state_reaches_a_known_node():
 
 def test_unknown_node():
     with pytest.raises(ValueError):
-        next_node("verify", state())
+        next_node("no_such_node", state())
 
 
 def test_generate_is_never_chosen_without_relevant_evidence():
