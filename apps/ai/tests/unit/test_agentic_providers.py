@@ -74,3 +74,54 @@ def test_prompts_load_and_treat_input_as_data():
 def test_response_format_rejects_invalid_values(value):
     with pytest.raises(LLMConfigError):
         LLMRequest("s", "u", response_format=value)
+
+
+def test_call_record_validation():
+    ok = runs.LLMCallRecord("grade", "p", "m", 5, None, 7, True)
+    assert ok.repair
+
+    for bad in (
+        dict(purpose="generate"),
+        dict(purpose="judge"),
+        dict(purpose=[]),
+        dict(purpose="grade", repair="yes"),
+        dict(purpose="grade", latency_ms=-1),
+        dict(purpose="grade", input_tokens=-1),
+        dict(purpose="grade", provider=""),
+    ):
+        args = dict(
+            purpose="grade", provider="p", model="m", latency_ms=1
+        )
+        args.update(bad)
+
+        with pytest.raises(RunPersistenceError):
+            runs.LLMCallRecord(**args)
+
+
+def test_agent_settings_defaults_and_validation():
+    s = load_generation_settings(gemini_api_key="k", llm_model="m")
+    limits = s.to_agentic_limits()
+
+    assert limits.max_retrieval_retries == 2
+    assert s.agent_utility_model is None
+
+    with pytest.raises(Exception):
+        load_generation_settings(
+            gemini_api_key="k", llm_model="m", agent_max_retrieval_retries=9
+        )
+
+    with pytest.raises(Exception):
+        load_generation_settings(
+            gemini_api_key="k", llm_model="m", agent_max_llm_calls="2"
+        )
+
+
+def test_minimum_relevant_cannot_exceed_grade_pool():
+    from evalrag_ai.core.config import SettingsError
+
+    with pytest.raises(SettingsError):
+        load_generation_settings(
+            gemini_api_key="k",
+            llm_model="m",
+            agent_min_relevant=11,
+        )
