@@ -59,6 +59,50 @@ from evalrag_ai.providers.llm import (
 from evalrag_ai.retrieval.errors import RetrievalError
 
 
+
+def _grade_payload(chunks, limits):
+    """Bound the serialized passage array, preserving retrieval order."""
+    batch = []
+    payload = []
+
+    for chunk in chunks:
+        text = clean_text(chunk.content).strip()[
+            :limits.max_grade_passage_chars
+        ]
+
+        if not text:
+            continue
+
+        n = len(batch) + 1
+        entry = {"n": n, "text": text}
+
+        if len(_encode(payload + [entry])) > limits.max_grade_context_chars:
+            if payload:
+                break
+
+            # Fit the highest-ranked passage instead of rejecting it.
+            low, high = 0, len(text)
+
+            while low < high:
+                mid = (low + high + 1) // 2
+                candidate = [{"n": n, "text": text[:mid]}]
+
+                if len(_encode(candidate)) <= limits.max_grade_context_chars:
+                    low = mid
+                else:
+                    high = mid - 1
+
+            if low == 0:
+                break
+
+            entry["text"] = text[:low]
+
+        batch.append(chunk)
+        payload.append(entry)
+
+    return batch, payload
+
+
 CHITCHAT = (
     "Hello! I answer questions using the documents in your "
     "workspace. Ask me something about them."
@@ -544,21 +588,7 @@ class AgenticRun(_Run):
 
         try:
             limits = self.p.agentic
-            batch = []
-            payload = []
-            used = 0
-
-            for chunk in self.pending:
-                text = clean_text(chunk.content)[
-                    : limits.max_grade_passage_chars
-                ]
-
-                if used + len(text) > limits.max_grade_context_chars:
-                    break
-
-                used += len(text)
-                batch.append(chunk)
-                payload.append({"n": len(batch), "text": text})
+            batch, payload = _grade_payload(self.pending, limits)
 
             self.pending = []
 
