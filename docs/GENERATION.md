@@ -103,3 +103,41 @@ Run live acceptance tests only with explicit opt-in:
 
 Live requests may consume quota. Provider failures end the run
 rather than silently falling back to ungraded retrieval.
+
+## Semantic verification
+
+Enable verification explicitly with agentic retrieval:
+
+    .venv/bin/python -m evalrag_ai.agent.cli ask \
+      --workspace "$WORKSPACE_ID" \
+      --mode fts \
+      --agentic --verify --json \
+      "What is the refund policy?"
+
+For LangGraph execution, use the optional agent environment and
+append --graph.
+
+Optional configuration:
+
+    export JUDGE_MODEL=gemini-3.1-flash-lite
+    export VERIFY_MAX_REGENERATIONS=1
+    export AGENT_MAX_LLM_CALLS=12
+
+Verification requires --agentic. Generated drafts are buffered until
+the verification decision completes.
+
+A grounded result represents successful model-based verification and
+server-side safeguards, not guaranteed factual correctness.
+
+Run the optional graph acceptance tests:
+
+    "$AGENT_VENV/bin/python" -m pytest \
+      tests/manual/verify_graph.py -v --tb=short
+
+Run the opt-in live verification tests:
+
+    ASSAY_REAL_GEMINI_CHECK=1 \
+    "$AGENT_VENV/bin/python" -m pytest \
+      tests/manual/verify_real_gemini.py -v -s --tb=short
+
+Live calls may consume quota or incur charges. Never commit API keys.
