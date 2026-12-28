@@ -28,6 +28,7 @@ from evalrag_ai.agent.errors import (
     AnswerFailed,
     EvidenceIntegrityError,
 )
+from evalrag_ai.agent.agentic_limits import AgenticLimits
 from evalrag_ai.agent.evidence import verify_evidence
 from evalrag_ai.agent.limits import AnswerLimits
 from evalrag_ai.agent.prompts import DEFAULT_VERSION, load_prompt
@@ -160,6 +161,8 @@ class _Run:
                 "deadline_seconds": self.limits.deadline_seconds,
             }
 
+            configuration.update(self._extra_configuration())
+
             if request_id is not None:
                 configuration["request_id"] = str(request_id)
 
@@ -183,6 +186,17 @@ class _Run:
                 configuration,
                 self.question,
             )
+
+    def _extra_configuration(self):
+        return {}
+
+    def drive(self) -> Iterator[AnswerEvent]:
+        yield from self.retrieve()
+
+        if self.ready_to_generate:
+            yield from self.generate()
+
+        yield from self.finalize()
 
     @property
     def ready_to_generate(self):
@@ -666,7 +680,14 @@ class AnswerPipeline:
         prompt_version: str = DEFAULT_VERSION,
         clock=time.monotonic,
         record_runs: bool = True,
+        agentic: AgenticLimits | None = None,
+        utility_llm: ChatModel | None = None,
     ):
+        if agentic is not None and not isinstance(
+            agentic, AgenticLimits
+        ):
+            raise InvalidQuery("Invalid agentic limits.")
+
         if limits is not None and not isinstance(
             limits, AnswerLimits
         ):
@@ -685,6 +706,25 @@ class AnswerPipeline:
         runs.GenerationCall(
             llm.provider, llm.model, latency_ms=0
         )
+
+        self.agentic = agentic
+        self.utility_llm = utility_llm or llm
+        self.utility_prompts = {}
+
+        if agentic is not None:
+            if not callable(getattr(self.utility_llm, "stream", None)):
+                raise InvalidQuery("Invalid utility model.")
+
+            runs.GenerationCall(
+                self.utility_llm.provider,
+                self.utility_llm.model,
+                latency_ms=0,
+            )
+
+            self.utility_prompts = {
+                name: load_prompt(name, prompt_version)
+                for name in ("classify", "rewrite", "grade")
+            }
 
         self.conn = conn
         self.retriever = retriever
@@ -708,13 +748,32 @@ class AnswerPipeline:
         index_config_id=None,
         top_k=None,
         request_id=None,
+        history=None,
     ):
+        if history is not None and self.agentic is None:
+            raise InvalidQuery(
+                "Conversation history requires agentic mode."
+            )
+
         if not self._active.acquire(blocking=False):
             raise AnswerError(
                 "This pipeline already has an active run."
             )
 
         try:
+            if self.agentic is not None:
+                from evalrag_ai.agent.agentic import AgenticRun
+
+                return AgenticRun(
+                    self,
+                    workspace_id,
+                    question,
+                    index_config_id,
+                    top_k,
+                    request_id,
+                    history=history,
+                )
+
             return _Run(
                 self,
                 workspace_id,
@@ -739,12 +798,7 @@ class AnswerPipeline:
         )
 
         try:
-            yield from run.retrieve()
-
-            if run.ready_to_generate:
-                yield from run.generate()
-
-            yield from run.finalize()
+            yield from run.drive()
 
         except (GeneratorExit, KeyboardInterrupt):
             run.abort("cancelled")
