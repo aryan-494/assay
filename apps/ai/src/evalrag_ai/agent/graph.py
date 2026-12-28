@@ -23,7 +23,7 @@ class _GraphStopped(Exception):
     """Internal cooperative cancellation signal."""
 
 
-def _build_graph():
+def _build_graph(agentic=False):
     try:
         from langgraph.config import get_stream_writer
         from langgraph.graph import END, START, StateGraph
@@ -74,6 +74,11 @@ def _build_graph():
 
         return "finalize"
 
+    if agentic:
+        return _build_agentic(
+            StateGraph, START, END, emit
+        )
+
     builder = StateGraph(_GraphState)
 
     builder.add_node("retrieve", retrieve)
@@ -98,11 +103,52 @@ def _build_graph():
     return builder.compile()
 
 
+def _build_agentic(StateGraph, START, END, emit):
+    """Same nodes as AgenticRun.drive(); edges come from flow.py."""
+
+    from evalrag_ai.agent.flow import START as FIRST
+
+    builder = StateGraph(_GraphState)
+
+    for name in (
+        "classify", "rewrite", "retrieve",
+        "grade", "generate", "finalize",
+    ):
+        builder.add_node(
+            name, lambda state, _n=name: emit(state, _n)
+        )
+
+    builder.add_edge(START, FIRST)
+
+    def router(node):
+        # The run owns the single transition table (flow.next_node).
+        return lambda state: state["run"].route(node)
+
+    targets = {
+        "classify": ("rewrite", "finalize"),
+        "rewrite": ("retrieve", "finalize"),
+        "retrieve": ("grade", "rewrite", "generate", "finalize"),
+        "grade": ("rewrite", "generate", "finalize"),
+    }
+
+    for node, options in targets.items():
+        builder.add_conditional_edges(
+            node, router(node), {o: o for o in options}
+        )
+
+    builder.add_edge("generate", "finalize")
+    builder.add_edge("finalize", END)
+
+    return builder.compile()
+
+
 def stream_graph(pipeline, workspace_id, question, **kwargs):
     """Stream the same events as AnswerPipeline.stream()."""
 
     # Check the optional dependency before creating a database run.
-    graph = _build_graph()
+    graph = _build_graph(
+        agentic=getattr(pipeline, "agentic", None) is not None
+    )
 
     try:
         from langsmith import tracing_context
@@ -153,6 +199,7 @@ def _stream_graph(graph, pipeline, workspace_id, question, **kwargs):
         iterator = graph.stream(
             {"run": run},
             stream_mode="custom",
+            config={"recursion_limit": 60},
         )
 
         for delivery in iterator:
