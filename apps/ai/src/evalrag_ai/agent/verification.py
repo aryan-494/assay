@@ -359,6 +359,15 @@ class VerifyMixin:
     # -- generation attempts --
 
     def _begin_attempt(self):
+        self._attempt_open = True
+        self._verified_ok = False
+        self._unverifiable = False
+
+        self._previous_generation_ms = self.metrics.get(
+            "generation_ms", 0.0
+        )
+        self.metrics["generation_ms"] = 0.0
+
         self.done = None
         self.filter = None
         self.metrics["generation_attempted"] = False
@@ -367,7 +376,13 @@ class VerifyMixin:
         self.verdict = None
 
     def _end_attempt(self):
+        if not getattr(self, "_attempt_open", False):
+            return
+
+        self._attempt_open = False
         attempted = bool(self.metrics.get("generation_attempted"))
+
+        elapsed = self.metrics.get("generation_ms", 0.0)
 
         if attempted:
             self._any_generation = True
@@ -382,6 +397,16 @@ class VerifyMixin:
                 output_tokens=done.output_tokens if done else None,
             ))
 
+        else:
+            # A reservation cancelled before invocation is not a call.
+            if self.budget.generation_calls > 1:
+                self.budget.regenerations -= 1
+
+            self.budget.generation_calls -= 1
+
+        self.metrics["generation_ms"] = round(
+            self._previous_generation_ms + elapsed, 2
+        )
         self.metrics["generation_attempted"] = self._any_generation
 
     @property
@@ -461,6 +486,7 @@ class VerifyMixin:
         ):
             self.verdict = "skipped"
             self._unverifiable = True
+            self._step_skipped = True
             return {"verdict": "skipped", "reason": "unverifiable"}
 
         shown = {p.ordinal: p.text for p in passages}
@@ -479,6 +505,7 @@ class VerifyMixin:
         if len(_encode(payload)) > limits.max_verify_context_chars:
             self.verdict = "skipped"
             self._unverifiable = True
+            self._step_skipped = True
             return {"verdict": "skipped", "reason": "unverifiable"}
 
         verdicts = self._utility(
@@ -488,6 +515,18 @@ class VerifyMixin:
             limits.verify_max_tokens,
             llm=self.p.judge_llm,
         )
+
+        self._check_deadline()
+
+        verify_evidence(
+            self.p.conn,
+            self.ws,
+            self.cfg,
+            [p.chunk for p in passages],
+            top_k=len(passages),
+        )
+
+        self._check_deadline()
 
         problems, overrides, ok = evaluate(units, verdicts, shown)
 
