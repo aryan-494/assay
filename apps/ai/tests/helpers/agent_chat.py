@@ -27,6 +27,9 @@ def purpose_of(request):
     if head.startswith("You judge"):
         return "grade"
 
+    if head.startswith("You check"):
+        return "verify"
+
     return "generate"
 
 
@@ -61,6 +64,20 @@ def grade_first(count_relevant):
         return json.dumps({"grades": [
             {"n": p["n"], "relevant": i < count_relevant}
             for i, p in enumerate(passages)
+        ]})
+
+    return make
+
+
+def verdicts(*labels):
+    """Verifier reply: one label per unit (last label repeats)."""
+
+    def make(request):
+        units = json.loads(request.user)["units"]
+
+        return json.dumps({"units": [
+            {"id": u["id"], "verdict": labels[min(i, len(labels) - 1)]}
+            for i, u in enumerate(units)
         ]})
 
     return make
