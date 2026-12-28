@@ -10,7 +10,7 @@ from importlib.resources import files
 SENTINEL = "INSUFFICIENT_CONTEXT"
 DEFAULT_VERSION = "v1"
 
-_NAMES = frozenset({"generate"})
+_NAMES = frozenset({"generate", "classify", "rewrite", "grade"})
 _VERSION = re.compile(r"v[0-9]{1,3}")
 
 
