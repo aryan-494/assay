@@ -69,3 +69,37 @@ Live requests may consume quota or incur charges.
 Remove temporary credentials after testing:
 
     unset GEMINI_API_KEY
+
+## Agentic retrieval
+
+Enable the Day 11 pipeline explicitly:
+
+    .venv/bin/python -m evalrag_ai.agent.cli ask \
+      --workspace "$WORKSPACE_ID" \
+      --mode hybrid \
+      --agentic \
+      "What is the refund policy?"
+
+Optional settings:
+
+    export AGENT_MAX_RETRIEVAL_RETRIES=2
+    export AGENT_MAX_LLM_CALLS=12
+    export AGENT_MIN_RELEVANT=1
+
+AGENT_UTILITY_MODEL can select a separate utility model.
+
+Add --graph to use LangGraph in the optional agent environment.
+
+Run the offline graph tests:
+
+    "$AGENT_VENV/bin/python" -m pytest \
+      tests/manual/agentic_graph.py -v
+
+Run live acceptance tests only with explicit opt-in:
+
+    ASSAY_REAL_GEMINI_CHECK=1 \
+      "$AGENT_VENV/bin/python" -m pytest \
+      tests/manual/agentic_real_gemini.py -v -s
+
+Live requests may consume quota. Provider failures end the run
+rather than silently falling back to ungraded retrieval.
