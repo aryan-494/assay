@@ -108,6 +108,9 @@ class AgentStats:
     relevant: int = 0
     logical_calls: int = 0
     repair_calls: int = 0
+    generations: int = 0
+    verifications: int = 0
+    regenerations: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +128,11 @@ class AnswerResult:
     # Set only by the agentic flow.
     route: str | None = None
     agent: AgentStats | None = None
+
+    # Set only when verification is enabled. True: every checked claim
+    # passed; False: rejected as unsupported; None: not verified.
+    grounded: bool | None = None
+    regenerations: int = 0
 
 
 @dataclass(frozen=True, slots=True)

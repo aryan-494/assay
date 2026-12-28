@@ -22,6 +22,13 @@ class FlowState:
     min_relevant: int = 1
     can_retry: bool = False
 
+    # Verification (opt-in). `has_draft` means generation produced a
+    # draft that the verify node should examine.
+    verify: bool = False
+    has_draft: bool = False
+    verdict: str | None = None  # supported | unsupported | skipped
+    can_regenerate: bool = False
+
 
 def _after_evidence(state: FlowState) -> str:
     # Blueprint section 7.6: enough -> generate; too few and a retry is
@@ -59,5 +66,20 @@ def next_node(node: str, state: FlowState) -> str:
 
     if node == "grade":
         return _after_evidence(state)
+
+    if node == "generate":
+        if state.verify and state.has_draft:
+            return "verify"
+
+        return "finalize"
+
+    if node == "verify":
+        # Only an unsupported draft with budget left loops back.
+        # Everything else ends: supported (publish), skipped
+        # (Day 10 refusal rules) or exhausted (ungrounded refusal).
+        if state.verdict == "unsupported" and state.can_regenerate:
+            return "generate"
+
+        return "finalize"
 
     raise ValueError("Unknown flow node.")

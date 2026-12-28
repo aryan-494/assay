@@ -190,6 +190,19 @@ class _Run:
     def _extra_configuration(self):
         return {}
 
+    # Verification hooks (overridden by VerifyMixin). With the
+    # defaults, generation streams exactly as in Day 10.
+    hold_tokens = False
+
+    def _system_prompt(self):
+        return self.p.system_prompt
+
+    def _generation_message(self):
+        return self.context.message
+
+    def _after_persist(self, recorded):
+        pass
+
     def drive(self) -> Iterator[AnswerEvent]:
         yield from self.retrieve()
 
@@ -379,8 +392,8 @@ class _Run:
             )
 
             request = LLMRequest(
-                self.p.system_prompt,
-                self.context.message,
+                self._system_prompt(),
+                self._generation_message(),
                 self.limits.max_output_tokens,
                 self.limits.temperature,
                 self.deadline,
@@ -410,7 +423,7 @@ class _Run:
 
                 text = self.filter.feed(item)
 
-                if text:
+                if text and not self.hold_tokens:
                     yield self._token(text)
 
             if self.done is None:
@@ -420,7 +433,7 @@ class _Run:
 
             tail = self.filter.finish()
 
-            if tail:
+            if tail and not self.hold_tokens:
                 yield self._token(tail)
 
             self._check_deadline()
@@ -535,6 +548,15 @@ class _Run:
 
         finally:
             self.metrics["run_recorded"] = recorded
+
+            try:
+                # Runs while the pipeline lock is still held, so the
+                # connection cannot be shared with a new run.
+                self._after_persist(recorded)
+            except Exception:
+                log.warning(
+                    "Run telemetry flush failed for %s", self.run_id
+                )
 
             self.closed = True
             self.p._active.release()
@@ -682,7 +704,25 @@ class AnswerPipeline:
         record_runs: bool = True,
         agentic: AgenticLimits | None = None,
         utility_llm: ChatModel | None = None,
+        verify=None,
+        judge_llm: ChatModel | None = None,
     ):
+        if verify is not None:
+            from evalrag_ai.agent.verification import VerifyLimits
+
+            if not isinstance(verify, VerifyLimits):
+                raise InvalidQuery("Invalid verification limits.")
+
+            if agentic is None:
+                raise InvalidQuery(
+                    "Verification requires agentic mode."
+                )
+
+        if judge_llm is not None and verify is None:
+            raise InvalidQuery(
+                "A judge model requires verification."
+            )
+
         if agentic is not None and not isinstance(
             agentic, AgenticLimits
         ):
@@ -708,7 +748,9 @@ class AnswerPipeline:
         )
 
         self.agentic = agentic
+        self.verify = verify
         self.utility_llm = utility_llm or llm
+        self.judge_llm = judge_llm or self.utility_llm
         self.utility_prompts = {}
 
         if agentic is not None:
@@ -721,9 +763,25 @@ class AnswerPipeline:
                 latency_ms=0,
             )
 
+            names = ["classify", "rewrite", "grade"]
+
+            if verify is not None:
+                if not callable(
+                    getattr(self.judge_llm, "stream", None)
+                ):
+                    raise InvalidQuery("Invalid judge model.")
+
+                runs.GenerationCall(
+                    self.judge_llm.provider,
+                    self.judge_llm.model,
+                    latency_ms=0,
+                )
+
+                names += ["verify", "regenerate"]
+
             self.utility_prompts = {
                 name: load_prompt(name, prompt_version)
-                for name in ("classify", "rewrite", "grade")
+                for name in names
             }
 
         self.conn = conn

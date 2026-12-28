@@ -112,7 +112,7 @@ def _build_agentic(StateGraph, START, END, emit):
 
     for name in (
         "classify", "rewrite", "retrieve",
-        "grade", "generate", "finalize",
+        "grade", "generate", "verify", "finalize",
     ):
         builder.add_node(
             name, lambda state, _n=name: emit(state, _n)
@@ -129,6 +129,10 @@ def _build_agentic(StateGraph, START, END, emit):
         "rewrite": ("retrieve", "finalize"),
         "retrieve": ("grade", "rewrite", "generate", "finalize"),
         "grade": ("rewrite", "generate", "finalize"),
+        # With verification off, route("generate") is always
+        # "finalize", which is the Day 11 edge.
+        "generate": ("verify", "finalize"),
+        "verify": ("generate", "finalize"),
     }
 
     for node, options in targets.items():
@@ -136,7 +140,6 @@ def _build_agentic(StateGraph, START, END, emit):
             node, router(node), {o: o for o in options}
         )
 
-    builder.add_edge("generate", "finalize")
     builder.add_edge("finalize", END)
 
     return builder.compile()

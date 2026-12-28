@@ -16,6 +16,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from evalrag_ai.agent.agentic_limits import AgenticLimits
+from evalrag_ai.agent.verification import VerifyLimits
 from evalrag_ai.agent.limits import (
     AnswerLimits,
     MAX_CONTEXT_CHARS,
@@ -132,6 +133,16 @@ class GenerationSettings(BaseSettings):
         default=1, ge=1, le=10,
     )
 
+    # Verification (opt-in via `ask --verify`). JUDGE_MODEL follows
+    # the blueprint; unset means "use the utility model".
+    judge_model: str | None = Field(
+        default=None, min_length=1, max_length=200,
+    )
+
+    verify_max_regenerations: int = Field(
+        default=1, ge=0, le=2,
+    )
+
     @field_validator("llm_provider", mode="before")
     @classmethod
     def normalize_provider(cls, value):
@@ -149,6 +160,7 @@ class GenerationSettings(BaseSettings):
         "agent_max_retrieval_retries",
         "agent_max_llm_calls",
         "agent_min_relevant",
+        "verify_max_regenerations",
         mode="before",
     )
     @classmethod
@@ -189,6 +201,11 @@ class GenerationSettings(BaseSettings):
             max_retrieval_retries=self.agent_max_retrieval_retries,
             max_llm_calls=self.agent_max_llm_calls,
             min_relevant=self.agent_min_relevant,
+        )
+
+    def to_verify_limits(self) -> VerifyLimits:
+        return VerifyLimits(
+            max_regenerations=self.verify_max_regenerations,
         )
 
     def to_answer_limits(self) -> AnswerLimits:

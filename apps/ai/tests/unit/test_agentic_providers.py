@@ -66,7 +66,7 @@ def test_prompts_load_and_treat_input_as_data():
         assert "JSON" in text
 
     with pytest.raises(ValueError):
-        load_prompt("verify")
+        load_prompt("no_such_prompt")
 
 
 
@@ -81,7 +81,7 @@ def test_call_record_validation():
     assert ok.repair
 
     for bad in (
-        dict(purpose="generate"),
+        dict(purpose="embed"),
         dict(purpose="judge"),
         dict(purpose=[]),
         dict(purpose="grade", repair="yes"),

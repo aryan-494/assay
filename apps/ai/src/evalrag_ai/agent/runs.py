@@ -95,10 +95,15 @@ class GenerationCall:
 
 UTILITY_PURPOSES = frozenset({"classify", "rewrite", "grade"})
 
+# Purposes accepted in the ordered `calls` list. `generate` and
+# `verify` appear only when verification is enabled; the legacy
+# `call=` argument remains the way to record a single generation.
+CALL_PURPOSES = UTILITY_PURPOSES | {"generate", "verify"}
+
 
 @dataclass(frozen=True, slots=True)
 class LLMCallRecord:
-    """One logical utility-model invocation (not an HTTP attempt).
+    """One logical model invocation (not an HTTP attempt).
 
     A repair attempt is its own logical call with `repair=True`.
     """
@@ -114,7 +119,7 @@ class LLMCallRecord:
     def __post_init__(self):
         if (
             not isinstance(self.purpose, str)
-            or self.purpose not in UTILITY_PURPOSES
+            or self.purpose not in CALL_PURPOSES
             or not isinstance(self.repair, bool)
         ):
             raise RunPersistenceError(
@@ -322,6 +327,8 @@ def finish_run(
     calls: Sequence[LLMCallRecord] = (),
     summary: dict | None = None,
     retrieval_retries: int = 0,
+    grounded: bool | None = None,
+    regenerations: int = 0,
 ) -> None:
     """Atomically finalize a running row and its logical LLM invocation."""
 
@@ -340,6 +347,23 @@ def finish_run(
         raise RunPersistenceError(
             "Invalid run refusal status."
         )
+
+    if (
+        type(regenerations) is not int
+        or not 0 <= regenerations <= 2
+    ):
+        raise RunPersistenceError("Invalid regeneration count.")
+
+    # grounded: True = verified, False = rejected as unsupported,
+    # None = not verified. Verified answers are never refusals and
+    # rejected ones are always refusals, so a row cannot contradict
+    # itself.
+    if grounded is not None and (
+        not isinstance(grounded, bool)
+        or status != "succeeded"
+        or grounded is refused
+    ):
+        raise RunPersistenceError("Invalid grounding status.")
 
     if status == "succeeded":
         if (
@@ -383,6 +407,13 @@ def finish_run(
             "Invalid utility call records."
         )
 
+    if call is not None and any(
+        c.purpose in ("generate", "verify") for c in calls
+    ):
+        raise RunPersistenceError(
+            "Mixed generation accounting modes."
+        )
+
     summary = _summary(summary)
 
     # Existing schema requires integer counters. Store zero when
@@ -399,7 +430,9 @@ def finish_run(
     _counter(output_tokens, "total output tokens")
 
     usage_metadata = {
-        "generation_attempted": call is not None,
+        "generation_attempted": call is not None or any(
+            c.purpose == "generate" for c in calls
+        ),
         "generation_usage": (
             {
                 "input_known": call.input_tokens is not None,
@@ -410,8 +443,8 @@ def finish_run(
         ),
     }
 
-    if calls:
-        usage_metadata["utility_calls"] = [
+    def _flags(records):
+        return [
             {
                 "purpose": c.purpose,
                 "repair": c.repair,
@@ -419,8 +452,24 @@ def finish_run(
                 "output_known": c.output_tokens is not None,
                 "price_known": False,
             }
-            for c in calls
+            for c in records
         ]
+
+    utility = [c for c in calls if c.purpose in UTILITY_PURPOSES]
+
+    if utility:
+        usage_metadata["utility_calls"] = _flags(utility)
+
+    if any(c.purpose in ("generate", "verify") for c in calls):
+        # Complete execution-ordered log, including each generation
+        # and verification attempt.
+        usage_metadata["call_log"] = _flags(calls)
+
+    usage_metadata["grounded_status"] = (
+        "verified" if grounded is True
+        else "unsupported" if grounded is False
+        else "not_verified"
+    )
 
     if summary is not None:
         usage_metadata["agent"] = summary
@@ -438,6 +487,8 @@ def finish_run(
                     error = %s,
                     latency_ms = %s,
                     retrieval_retries = %s,
+                    grounded = %s,
+                    regenerations = %s,
                     input_tokens = %s,
                     output_tokens = %s,
                     pipeline_config = pipeline_config || %s,
@@ -454,6 +505,8 @@ def finish_run(
                     error,
                     latency_ms,
                     retrieval_retries,
+                    grounded,
+                    regenerations,
                     input_tokens,
                     output_tokens,
                     Jsonb(usage_metadata),
@@ -536,3 +589,178 @@ def finish_run(
         raise RunPersistenceError(
             "The generation run could not be finalized."
         ) from None
+
+
+_STEP_NODES = frozenset({
+    "classify", "rewrite", "retrieve", "grade", "evidence",
+    "generate", "verify", "finalize",
+})
+
+_STEP_STATUSES = frozenset({"ok", "error", "skipped"})
+
+_STEP_COUNTS = frozenset({
+    "queries", "candidates", "graded", "relevant",
+    "attempt", "units", "problems", "overrides",
+})
+
+_STEP_FLAGS = frozenset({
+    "tokens_known", "interrupted",
+})
+
+_STEP_LABELS = {
+    "label": frozenset({"in_scope", "chitchat", "unsafe"}),
+    "verdict": frozenset({
+        "supported", "unsupported", "skipped",
+    }),
+    "reason": frozenset({
+        "not_checkable", "uncited",
+        "invalid_citations", "unverifiable",
+    }),
+    "outcome": frozenset({
+        "answered", "refused", "error",
+    }),
+}
+
+
+def safe_metadata(value) -> dict | None:
+    """Accept only explicitly permitted counters, flags and labels."""
+
+    if value is None:
+        return None
+
+    if not isinstance(value, dict) or len(value) > 24:
+        raise RunPersistenceError("Invalid step metadata.")
+
+    out = {}
+
+    for key, item in value.items():
+        if not isinstance(key, str):
+            raise RunPersistenceError("Invalid step metadata.")
+
+        if key in _STEP_COUNTS:
+            valid = type(item) is int and 0 <= item < 2**31
+
+        elif key in _STEP_FLAGS:
+            valid = type(item) is bool
+
+        elif key in _STEP_LABELS:
+            valid = (
+                isinstance(item, str)
+                and item in _STEP_LABELS[key]
+            )
+
+        else:
+            valid = False
+
+        if not valid:
+            raise RunPersistenceError("Invalid step metadata.")
+
+        out[key] = item
+
+    return out
+
+
+def record_step(
+    conn,
+    workspace_id: UUID,
+    run_id: UUID,
+    *,
+    index: int,
+    node: str,
+    status: str,
+    duration_ms: int | None,
+    input: dict | None = None,
+    output: dict | None = None,
+) -> bool:
+    """Persist one finished step in its own short transaction.
+
+    Returns False when the row already existed (idempotent on
+    `(run_id, step_index)`). Must never be called while a model
+    stream is open; it requires an idle connection.
+    """
+
+    _uuid(workspace_id, "workspace")
+    _uuid(run_id, "run ID")
+
+    if (
+        type(index) is not int
+        or not 0 <= index < 10_000
+        or not isinstance(node, str)
+        or node not in _STEP_NODES
+        or not isinstance(status, str)
+        or status not in _STEP_STATUSES
+    ):
+        raise RunPersistenceError("Invalid step record.")
+
+    if duration_ms is not None:
+        if (
+            type(duration_ms) not in (int, float)
+            or not 0 <= duration_ms < 2**31
+        ):
+            raise RunPersistenceError("Invalid step duration.")
+
+        duration_ms = int(duration_ms)
+        _counter(duration_ms, "step duration")
+
+    input = safe_metadata(input)
+    output = safe_metadata(output)
+
+    _idle(conn)
+
+    try:
+        with tenant_tx(conn, workspace_id):
+            row = conn.execute(
+                """
+                INSERT INTO run_steps (
+                    workspace_id, run_id, step_index, node,
+                    status, input, output, duration_ms
+                )
+                SELECT %s, q.id, %s, %s, %s, %s, %s, %s
+                FROM query_runs q
+                WHERE q.id = %s AND q.workspace_id = %s
+                ON CONFLICT (run_id, step_index) DO NOTHING
+                RETURNING id
+                """,
+                (
+                    workspace_id,
+                    index,
+                    node,
+                    status,
+                    None if input is None else Jsonb(input),
+                    None if output is None else Jsonb(output),
+                    duration_ms,
+                    run_id,
+                    workspace_id,
+                ),
+            ).fetchone()
+            if row is None:
+                existing = conn.execute(
+                    """
+                    SELECT node, status, duration_ms, input, output
+                    FROM run_steps
+                    WHERE workspace_id = %s
+                      AND run_id = %s
+                      AND step_index = %s
+                    """,
+                    (workspace_id, run_id, index),
+                ).fetchone()
+
+                expected = {
+                    "node": node,
+                    "status": status,
+                    "duration_ms": duration_ms,
+                    "input": input,
+                    "output": output,
+                }
+
+                if existing is not None and dict(existing) != expected:
+                    raise RunPersistenceError(
+                        "Conflicting step record."
+                    )
+
+    except psycopg.Error:
+        raise RunPersistenceError(
+            "The run step could not be recorded."
+        ) from None
+
+    return row is not None

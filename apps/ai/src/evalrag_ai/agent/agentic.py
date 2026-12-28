@@ -33,6 +33,8 @@ from evalrag_ai.agent.pipeline import (
     _Run,
 )
 from evalrag_ai.agent.retrievers import validate_context_chunks
+from evalrag_ai.agent.telemetry import TelemetryMixin
+from evalrag_ai.agent.verification import UNGROUNDED, VerifyMixin
 from evalrag_ai.agent.structured import (
     MAX_RESPONSE_CHARS,
     StructuredOutputError,
@@ -128,10 +130,20 @@ def _refusal_text(searches: int) -> str:
     )
 
 
-class AgenticRun(_Run):
+UNVERIFIABLE = (
+    "I could not verify an answer against your documents, so I am "
+    "not publishing one."
+)
+
+
+class AgenticRun(TelemetryMixin, VerifyMixin, _Run):
+    _unverifiable = False
+
     def __init__(self, pipeline, *args, history=None):
         self.history = validate_history(history)
-        self.budget = Budget(pipeline.agentic)
+        self.budget = Budget(
+            pipeline.agentic, verify_limits=pipeline.verify
+        )
         self.calls: list[runs.LLMCallRecord] = []
 
         self.route_label = None
@@ -152,18 +164,35 @@ class AgenticRun(_Run):
     def _extra_configuration(self):
         p = self.p
 
-        return {
+        config = {
             "agentic": p.agentic.as_config(),
             "utility_provider": p.utility_llm.provider,
             "utility_model": p.utility_llm.model,
             "history_turns": len(self.history),
         }
 
+        if p.verify is not None:
+            config["verify"] = p.verify.as_config()
+            config["judge_provider"] = p.judge_llm.provider
+            config["judge_model"] = p.judge_llm.model
+
+        return config
+
     @property
     def ready_to_generate(self):
         return self.error is None and self.go_generate
 
     def _step(self, node, status, elapsed=None, data=None):
+        if status == "start":
+            self._telemetry_start(node)
+        else:
+            if node == "generate" and self.verifying:
+                self._end_attempt()
+
+            self._telemetry_end(
+                node, elapsed, self._step_output(node, data)
+            )
+
         return AnswerEvent(
             "step",
             self.run_id,
@@ -172,6 +201,34 @@ class AgenticRun(_Run):
             elapsed_ms=elapsed,
             data=data,
         )
+
+    def _step_output(self, node, data):
+        """Persisted step metadata: counters and fixed labels only."""
+
+        out = dict(data or {})
+
+        if node == "generate":
+            out.setdefault("attempt", max(1, self.budget.generation_calls))
+            out["tokens_known"] = (
+                self.done is not None
+                and self.done.input_tokens is not None
+                and self.done.output_tokens is not None
+            )
+
+        elif node == "finalize":
+            out["outcome"] = (
+                "error" if self.error else
+                "refused" if getattr(
+                    self, "_finalizing_refused", False
+                ) else "answered"
+            )
+
+        return out or None
+
+    def _after_persist(self, recorded):
+        # Flush a node left open by cancellation, or the finalize node
+        # itself, while the pipeline lock is still held.
+        self._telemetry_flush()
 
     # ---- flow ---------------------------------------------------
 
@@ -183,6 +240,10 @@ class AgenticRun(_Run):
             relevant=len(self.relevant_chunks),
             min_relevant=self.p.agentic.min_relevant,
             can_retry=self.budget.can_retry(),
+            verify=self.verifying,
+            has_draft=self.has_draft,
+            verdict=self.verdict,
+            can_regenerate=self.budget.can_regenerate(),
         )
 
     def route(self, node: str) -> str:
@@ -196,18 +257,17 @@ class AgenticRun(_Run):
     def drive(self) -> Iterator[AnswerEvent]:
         node = START
 
-        while node not in ("generate", "finalize"):
+        while node != "finalize":
             yield from getattr(self, node)()
             node = self.route(node)
-
-        if node == "generate":
-            yield from self.generate()
 
         yield from self.finalize()
 
     # ---- utility calls ------------------------------------------
 
-    def _collect(self, purpose, system, user, max_tokens, repair):
+    def _collect(
+        self, purpose, system, user, max_tokens, repair, llm=None
+    ):
         """One logical utility call. Never yields model text."""
 
         request = LLMRequest(
@@ -219,7 +279,7 @@ class AgenticRun(_Run):
             response_format="json",
         )
 
-        llm = self.p.utility_llm
+        llm = llm or self.p.utility_llm
         started = self.p.clock()
         stream = iterator = done = None
         parts = []
@@ -292,7 +352,9 @@ class AgenticRun(_Run):
 
         return "".join(parts)
 
-    def _utility(self, purpose, payload, parser, max_tokens):
+    def _utility(
+        self, purpose, payload, parser, max_tokens, llm=None
+    ):
         system = self.p.utility_prompts[purpose]
         category = None
 
@@ -302,7 +364,9 @@ class AgenticRun(_Run):
             self._check_deadline()
 
             try:
-                self.budget.reserve_call(repair=repair)
+                self.budget.reserve_call(
+                    repair=repair, purpose=purpose
+                )
             except BudgetExhausted:
                 if repair:
                     # No repair budget: report the original problem.
@@ -318,7 +382,8 @@ class AgenticRun(_Run):
 
             try:
                 text = self._collect(
-                    purpose, system, _encode(body), max_tokens, repair
+                    purpose, system, _encode(body), max_tokens,
+                    repair, llm,
                 )
                 return parser(text)
             except StructuredOutputError as exc:
@@ -328,6 +393,8 @@ class AgenticRun(_Run):
                 category = exc.category
 
     def _node_failure(self, exc, fallback="llm_error"):
+        self._step_failed = True
+
         if isinstance(exc, _Cancelled):
             self._fail("cancelled", "The request was cancelled.")
 
@@ -684,7 +751,20 @@ class AgenticRun(_Run):
         )
 
         if self.error is None and self.go_generate:
-            yield from super().generate()
+            if self.verifying:
+                try:
+                    self.budget.reserve_generation()
+                except BudgetExhausted as exc:
+                    self._node_failure(exc)
+                    return
+
+                self._begin_attempt()
+
+            try:
+                yield from super().generate()
+            finally:
+                if self.verifying:
+                    self._end_attempt()
 
     # ---- completion ----------------------------------------------
 
@@ -695,8 +775,16 @@ class AgenticRun(_Run):
             graded=len(self.graded),
             relevant=len(self.relevant_chunks),
             logical_calls=len(self.calls)
-            + (1 if self.metrics.get("generation_attempted") else 0),
+            + (
+                1
+                if self.metrics.get("generation_attempted")
+                and not self.verifying
+                else 0
+            ),
             repair_calls=self.budget.repairs,
+            generations=self.budget.generation_calls,
+            verifications=self.budget.verify_calls,
+            regenerations=self.budget.regenerations,
         )
 
     def _summary(self):
@@ -710,9 +798,96 @@ class AgenticRun(_Run):
             "relevant": stats.relevant,
             "logical_calls": stats.logical_calls,
             "repair_calls": stats.repair_calls,
+            "steps_recorded": self.steps_recorded,
+            "steps_dropped": self.steps_dropped,
+            **(
+                {
+                    "generations": stats.generations,
+                    "verifications": stats.verifications,
+                    "regenerations": stats.regenerations,
+                }
+                if self.verifying else {}
+            ),
         }
 
+    def _grounded(self):
+        if not self.verifying or self.error is not None:
+            return None
+
+        if self.preset is not None:
+            return False if self.preset[2] == "ungrounded" else None
+
+        return True if self._verified_ok else None
+
+    def _call(self):
+        # With verification every generation is an ordered entry in
+        # `self.calls`; the legacy single-call path would duplicate it.
+        if self.verifying:
+            return None
+
+        return super()._call()
+
+    def _is_canned_chitchat(self, answer):
+        return (
+            self.route_label == "chitchat"
+            and self.preset == (CHITCHAT, False, None)
+            and answer == CHITCHAT
+            and self.budget.generation_calls == 0
+        )
+
+    def _complete(self, answer, refused):
+        self._finalizing_refused = refused
+
+        if (
+            self.verifying
+            and self.error is None
+            and answer is not None
+            and not refused
+            and not self._is_canned_chitchat(answer)
+        ):
+            if self._verified_ok:
+                try:
+                    self._check_deadline()
+
+                    passages = self.context.passages
+                    verify_evidence(
+                        self.p.conn,
+                        self.ws,
+                        self.cfg,
+                        [p.chunk for p in passages],
+                        top_k=len(passages),
+                    )
+
+                    self._check_deadline()
+
+                except Exception as exc:
+                    self._node_failure(exc)
+
+            elif not self.p.record_runs:
+                # Publication must also be safe without DB persistence.
+                self._fail(
+                    "verification_incomplete",
+                    "The answer could not be verified.",
+                )
+
+        super()._complete(answer, refused)
+
     def _persist(self, answer, refused):
+        grounded = self._grounded()
+
+        if (
+            self.verifying
+            and self.error is None
+            and answer is not None
+            and not refused
+            and not self._verified_ok
+            and not self._is_canned_chitchat(answer)
+        ):
+            # Defence in depth: no unverified answer is ever stored.
+            raise runs.RunPersistenceError(
+                "Unverified answer cannot be recorded."
+            )
+
         runs.finish_run(
             self.p.conn,
             self.ws,
@@ -726,6 +901,8 @@ class AgenticRun(_Run):
             calls=tuple(self.calls),
             summary=self._summary(),
             retrieval_retries=self.budget.retries_used,
+            grounded=grounded,
+            regenerations=self.budget.regenerations,
         )
 
     def finalize(self):
@@ -749,6 +926,17 @@ class AgenticRun(_Run):
                 True,
                 reason,
             )
+
+        if self.verifying and self.error is None and self.preset is None:
+            if self.verdict == "unsupported":
+                self.preset = (UNGROUNDED, True, "ungrounded")
+            elif self.verdict == "skipped" and self._unverifiable:
+                self.preset = (UNVERIFIABLE, True, "unverifiable")
+            elif self.verdict is None:
+                self._fail(
+                    "verification_incomplete",
+                    "The answer could not be verified.",
+                )
 
         if self.error is not None or self.preset is None:
             for event in super().finalize():
@@ -792,6 +980,8 @@ class AgenticRun(_Run):
             stats=AnswerStats(**self.metrics),
             route=self.route_label,
             agent=self._agent_stats(),
+            grounded=self._grounded(),
+            regenerations=self.budget.regenerations,
         )
 
         yield AnswerEvent(
@@ -806,6 +996,8 @@ class AgenticRun(_Run):
             event.result,
             route=self.route_label,
             agent=self._agent_stats(),
+            grounded=self._grounded(),
+            regenerations=self.budget.regenerations,
         )
 
         return replace(event, result=self.result)
