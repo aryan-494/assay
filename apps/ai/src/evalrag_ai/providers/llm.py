@@ -78,7 +78,14 @@ class LLMRequest:
     # Absolute monotonic-clock deadline.
     deadline: float | None = None
 
+    # "json" asks the provider for a JSON-only response. It is a hint:
+    # callers must still validate the output strictly.
+    response_format: Literal["text", "json"] = "text"
+
     def __post_init__(self) -> None:
+        if self.response_format not in ("text", "json"):
+            raise LLMConfigError("Invalid response format.")
+
         _validate_prompt(
             self.system, MAX_SYSTEM_CHARS, "system"
         )

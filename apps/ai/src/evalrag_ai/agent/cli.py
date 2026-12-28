@@ -86,6 +86,12 @@ def _parser():
     )
 
     ask.add_argument(
+        "--agentic",
+        action="store_true",
+        help="classify, rewrite, grade and retry before generating",
+    )
+
+    ask.add_argument(
         "--json",
         action="store_true",
         help="output only the authoritative final result",
@@ -242,8 +248,20 @@ def main(argv: list[str] | None = None) -> int:
                 candidates=args.candidates,
             )
 
+        extra = {}
+
+        if args.agentic:
+            extra["agentic"] = generation.to_agentic_limits()
+
+            if generation.agent_utility_model:
+                extra["utility_llm"] = build_chat_model(
+                    generation.model_copy(update={
+                        "llm_model": generation.agent_utility_model
+                    })
+                )
+
         pipeline = AnswerPipeline(
-            conn, retriever, llm, limits=limits
+            conn, retriever, llm, limits=limits, **extra
         )
 
         kwargs = {

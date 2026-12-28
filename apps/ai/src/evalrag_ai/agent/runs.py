@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from uuid import UUID, uuid4, uuid5
 
@@ -90,6 +91,69 @@ class GenerationCall:
             "output token usage",
             optional=True,
         )
+
+
+UTILITY_PURPOSES = frozenset({"classify", "rewrite", "grade"})
+
+
+@dataclass(frozen=True, slots=True)
+class LLMCallRecord:
+    """One logical utility-model invocation (not an HTTP attempt).
+
+    A repair attempt is its own logical call with `repair=True`.
+    """
+
+    purpose: str
+    provider: str
+    model: str
+    latency_ms: int
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    repair: bool = False
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.purpose, str)
+            or self.purpose not in UTILITY_PURPOSES
+            or not isinstance(self.repair, bool)
+        ):
+            raise RunPersistenceError(
+                "Invalid utility call metadata."
+            )
+
+        # Reuses the provider/model/usage validation.
+        GenerationCall(
+            self.provider,
+            self.model,
+            self.latency_ms,
+            self.input_tokens,
+            self.output_tokens,
+        )
+
+
+_MAX_CALLS = 64
+
+
+def _summary(value):
+    if value is None:
+        return None
+
+    if (
+        not isinstance(value, dict)
+        or len(value) > 32
+        or not all(
+            isinstance(k, str)
+            and _ERROR_CODE.fullmatch(k)
+            and (
+                isinstance(v, (bool, int))
+                or (isinstance(v, str) and len(v) <= 64)
+            )
+            for k, v in value.items()
+        )
+    ):
+        raise RunPersistenceError("Invalid run summary.")
+
+    return value
 
 
 def run_id_for(
@@ -255,6 +319,9 @@ def finish_run(
     error: str | None,
     latency_ms: int,
     call: GenerationCall | None = None,
+    calls: Sequence[LLMCallRecord] = (),
+    summary: dict | None = None,
+    retrieval_retries: int = 0,
 ) -> None:
     """Atomically finalize a running row and its logical LLM invocation."""
 
@@ -262,6 +329,12 @@ def finish_run(
     _uuid(run_id, "run ID")
 
     _counter(latency_ms, "run latency")
+
+    if (
+        type(retrieval_retries) is not int
+        or not 0 <= retrieval_retries <= 3
+    ):
+        raise RunPersistenceError("Invalid retrieval retry count.")
 
     if not isinstance(refused, bool):
         raise RunPersistenceError(
@@ -301,14 +374,29 @@ def finish_run(
             "Invalid generation call metadata."
         )
 
+    if (
+        not isinstance(calls, (list, tuple))
+        or len(calls) > _MAX_CALLS
+        or not all(isinstance(c, LLMCallRecord) for c in calls)
+    ):
+        raise RunPersistenceError(
+            "Invalid utility call records."
+        )
+
+    summary = _summary(summary)
+
     # Existing schema requires integer counters. Store zero when
     # unknown, but retain explicit availability flags in run metadata.
+    # Run totals cover every logical call recorded for the run.
     input_tokens = (
         call.input_tokens or 0 if call else 0
-    )
+    ) + sum(c.input_tokens or 0 for c in calls)
     output_tokens = (
         call.output_tokens or 0 if call else 0
-    )
+    ) + sum(c.output_tokens or 0 for c in calls)
+
+    _counter(input_tokens, "total input tokens")
+    _counter(output_tokens, "total output tokens")
 
     usage_metadata = {
         "generation_attempted": call is not None,
@@ -322,6 +410,21 @@ def finish_run(
         ),
     }
 
+    if calls:
+        usage_metadata["utility_calls"] = [
+            {
+                "purpose": c.purpose,
+                "repair": c.repair,
+                "input_known": c.input_tokens is not None,
+                "output_known": c.output_tokens is not None,
+                "price_known": False,
+            }
+            for c in calls
+        ]
+
+    if summary is not None:
+        usage_metadata["agent"] = summary
+
     _idle(conn)
 
     try:
@@ -334,6 +437,7 @@ def finish_run(
                     refused = %s,
                     error = %s,
                     latency_ms = %s,
+                    retrieval_retries = %s,
                     input_tokens = %s,
                     output_tokens = %s,
                     pipeline_config = pipeline_config || %s,
@@ -349,6 +453,7 @@ def finish_run(
                     refused,
                     error,
                     latency_ms,
+                    retrieval_retries,
                     input_tokens,
                     output_tokens,
                     Jsonb(usage_metadata),
@@ -360,6 +465,39 @@ def finish_run(
             if row is None:
                 raise RunPersistenceError(
                     "The generation run could not be finalized."
+                )
+
+            for record in calls:
+                conn.execute(
+                    """
+                    INSERT INTO llm_calls (
+                        workspace_id,
+                        run_id,
+                        purpose,
+                        provider,
+                        model,
+                        input_tokens,
+                        output_tokens,
+                        latency_ms,
+                        cost_usd,
+                        price_known
+                    )
+                    VALUES (
+                        %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        0, false
+                    )
+                    """,
+                    (
+                        workspace_id,
+                        run_id,
+                        record.purpose,
+                        record.provider,
+                        record.model,
+                        record.input_tokens or 0,
+                        record.output_tokens or 0,
+                        record.latency_ms,
+                    ),
                 )
 
             if call is not None:
@@ -388,8 +526,8 @@ def finish_run(
                         run_id,
                         call.provider,
                         call.model,
-                        input_tokens,
-                        output_tokens,
+                        call.input_tokens or 0,
+                        call.output_tokens or 0,
                         call.latency_ms,
                     ),
                 )

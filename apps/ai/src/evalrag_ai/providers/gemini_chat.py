@@ -224,6 +224,11 @@ class GeminiChat:
             },
         }
 
+        if request.response_format == "json":
+            body["generationConfig"]["responseMimeType"] = (
+                "application/json"
+            )
+
         async with self._client_factory() as client:
             last: LLMError = LLMUnavailable(
                 "The language model service is unavailable."

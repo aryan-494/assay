@@ -15,6 +15,7 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from evalrag_ai.agent.agentic_limits import AgenticLimits
 from evalrag_ai.agent.limits import (
     AnswerLimits,
     MAX_CONTEXT_CHARS,
@@ -114,6 +115,23 @@ class GenerationSettings(BaseSettings):
         default=24000, ge=256, le=MAX_CONTEXT_CHARS,
     )
 
+    # Agentic flow (opt-in). Blueprint default: two retries.
+    agent_utility_model: str | None = Field(
+        default=None, min_length=1, max_length=200,
+    )
+
+    agent_max_retrieval_retries: int = Field(
+        default=2, ge=0, le=3,
+    )
+
+    agent_max_llm_calls: int = Field(
+        default=12, ge=3, le=32,
+    )
+
+    agent_min_relevant: int = Field(
+        default=1, ge=1, le=10,
+    )
+
     @field_validator("llm_provider", mode="before")
     @classmethod
     def normalize_provider(cls, value):
@@ -128,6 +146,9 @@ class GenerationSettings(BaseSettings):
         "answer_top_k",
         "answer_max_passage_chars",
         "answer_max_context_chars",
+        "agent_max_retrieval_retries",
+        "agent_max_llm_calls",
+        "agent_min_relevant",
         mode="before",
     )
     @classmethod
@@ -162,6 +183,13 @@ class GenerationSettings(BaseSettings):
             raise ValueError("Expected a number.")
 
         return value
+
+    def to_agentic_limits(self) -> AgenticLimits:
+        return AgenticLimits(
+            max_retrieval_retries=self.agent_max_retrieval_retries,
+            max_llm_calls=self.agent_max_llm_calls,
+            min_relevant=self.agent_min_relevant,
+        )
 
     def to_answer_limits(self) -> AnswerLimits:
         return AnswerLimits(
