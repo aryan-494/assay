@@ -92,6 +92,12 @@ def _parser():
     )
 
     ask.add_argument(
+        "--verify",
+        action="store_true",
+        help="verify the answer against its evidence (needs --agentic)",
+    )
+
+    ask.add_argument(
         "--json",
         action="store_true",
         help="output only the authoritative final result",
@@ -188,6 +194,14 @@ def _print_result(result, *, json_output):
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
 
+
+    if args.verify and not args.agentic:
+        print(
+            "error: invalid_options. --verify requires --agentic.",
+            file=sys.stderr,
+        )
+        return 2
+
     setup_logging(os.environ.get("LOG_LEVEL", "WARNING"))
 
     conn = None
@@ -257,6 +271,16 @@ def main(argv: list[str] | None = None) -> int:
                 extra["utility_llm"] = build_chat_model(
                     generation.model_copy(update={
                         "llm_model": generation.agent_utility_model
+                    })
+                )
+
+        if args.verify:
+            extra["verify"] = generation.to_verify_limits()
+
+            if generation.judge_model:
+                extra["judge_llm"] = build_chat_model(
+                    generation.model_copy(update={
+                        "llm_model": generation.judge_model
                     })
                 )
 
