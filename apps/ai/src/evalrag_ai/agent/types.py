@@ -99,6 +99,18 @@ class AnswerStats:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentStats:
+    """Counters for the agentic flow. Never contains text."""
+
+    retrieval_rounds: int = 0
+    unique_queries: int = 0
+    graded: int = 0
+    relevant: int = 0
+    logical_calls: int = 0
+    repair_calls: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class AnswerResult:
     run_id: UUID
     answer: str
@@ -109,6 +121,10 @@ class AnswerResult:
     invalid_markers: tuple[int, ...]
     malformed_markers: int
     stats: AnswerStats
+
+    # Set only by the agentic flow.
+    route: str | None = None
+    agent: AgentStats | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,3 +144,6 @@ class AnswerEvent:
     message: str | None = None
 
     elapsed_ms: float | None = None
+
+    # Safe, text-free metadata for step events (counts and labels).
+    data: dict | None = None
