@@ -326,6 +326,18 @@ def test_retry_rewrites_then_succeeds(corpus, worker_conn):
     second = json.loads(llm.requests_for("rewrite")[1].user)
     assert second["previous_queries"]
 
+    with tenant_tx(worker_conn, corpus.ws):
+        record = worker_conn.execute(
+            "SELECT retrieval_retries FROM query_runs WHERE id = %s",
+            (result.run_id,),
+        ).fetchone()
+
+    assert record["retrieval_retries"] == 1
+
+    calls, _ = rows(worker_conn, corpus, result.run_id)
+    assert [c[0] for c in calls] == llm.purposes()
+
+
 
 def test_unique_queries_never_repeat(corpus, worker_conn):
     llm = RoutedChat(
@@ -968,3 +980,30 @@ def test_truncated_classification_can_be_repaired(
     calls, _ = rows(worker_conn, corpus, result.run_id)
 
     assert [c[0] for c in calls].count("classify") == 2
+
+
+@pytest.mark.parametrize("bad", [-1, 4, True, "1", 1.5])
+def test_invalid_retry_counts_are_rejected(corpus, worker_conn, bad):
+    from evalrag_ai.agent import runs
+    from evalrag_ai.agent.errors import RunPersistenceError
+
+    run_id = runs.run_id_for(corpus.ws, None)
+
+    runs.start_run(
+        worker_conn, corpus.ws, run_id, corpus.cfg, {}, QUESTION
+    )
+
+    with pytest.raises(RunPersistenceError):
+        runs.finish_run(
+            worker_conn, corpus.ws, run_id,
+            status="succeeded",
+            answer="Answer",
+            refused=False,
+            error=None,
+            latency_ms=10,
+            retrieval_retries=bad,
+        )
+
+    calls, row = rows(worker_conn, corpus, run_id)
+    assert row[0] == "running"
+    assert calls == []

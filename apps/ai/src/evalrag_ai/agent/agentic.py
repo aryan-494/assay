@@ -725,6 +725,7 @@ class AgenticRun(_Run):
             call=self._call(),
             calls=tuple(self.calls),
             summary=self._summary(),
+            retrieval_retries=self.budget.retries_used,
         )
 
     def finalize(self):

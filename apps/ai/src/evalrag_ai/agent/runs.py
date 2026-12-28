@@ -113,7 +113,8 @@ class LLMCallRecord:
 
     def __post_init__(self):
         if (
-            self.purpose not in UTILITY_PURPOSES
+            not isinstance(self.purpose, str)
+            or self.purpose not in UTILITY_PURPOSES
             or not isinstance(self.repair, bool)
         ):
             raise RunPersistenceError(
@@ -320,6 +321,7 @@ def finish_run(
     call: GenerationCall | None = None,
     calls: Sequence[LLMCallRecord] = (),
     summary: dict | None = None,
+    retrieval_retries: int = 0,
 ) -> None:
     """Atomically finalize a running row and its logical LLM invocation."""
 
@@ -327,6 +329,12 @@ def finish_run(
     _uuid(run_id, "run ID")
 
     _counter(latency_ms, "run latency")
+
+    if (
+        type(retrieval_retries) is not int
+        or not 0 <= retrieval_retries <= 3
+    ):
+        raise RunPersistenceError("Invalid retrieval retry count.")
 
     if not isinstance(refused, bool):
         raise RunPersistenceError(
@@ -387,6 +395,9 @@ def finish_run(
         call.output_tokens or 0 if call else 0
     ) + sum(c.output_tokens or 0 for c in calls)
 
+    _counter(input_tokens, "total input tokens")
+    _counter(output_tokens, "total output tokens")
+
     usage_metadata = {
         "generation_attempted": call is not None,
         "generation_usage": (
@@ -426,6 +437,7 @@ def finish_run(
                     refused = %s,
                     error = %s,
                     latency_ms = %s,
+                    retrieval_retries = %s,
                     input_tokens = %s,
                     output_tokens = %s,
                     pipeline_config = pipeline_config || %s,
@@ -441,6 +453,7 @@ def finish_run(
                     refused,
                     error,
                     latency_ms,
+                    retrieval_retries,
                     input_tokens,
                     output_tokens,
                     Jsonb(usage_metadata),
@@ -452,38 +465,6 @@ def finish_run(
             if row is None:
                 raise RunPersistenceError(
                     "The generation run could not be finalized."
-                )
-
-            if call is not None:
-                conn.execute(
-                    """
-                    INSERT INTO llm_calls (
-                        workspace_id,
-                        run_id,
-                        purpose,
-                        provider,
-                        model,
-                        input_tokens,
-                        output_tokens,
-                        latency_ms,
-                        cost_usd,
-                        price_known
-                    )
-                    VALUES (
-                        %s, %s, 'generate',
-                        %s, %s, %s, %s, %s,
-                        0, false
-                    )
-                    """,
-                    (
-                        workspace_id,
-                        run_id,
-                        call.provider,
-                        call.model,
-                        call.input_tokens or 0,
-                        call.output_tokens or 0,
-                        call.latency_ms,
-                    ),
                 )
 
             for record in calls:
@@ -516,6 +497,38 @@ def finish_run(
                         record.input_tokens or 0,
                         record.output_tokens or 0,
                         record.latency_ms,
+                    ),
+                )
+
+            if call is not None:
+                conn.execute(
+                    """
+                    INSERT INTO llm_calls (
+                        workspace_id,
+                        run_id,
+                        purpose,
+                        provider,
+                        model,
+                        input_tokens,
+                        output_tokens,
+                        latency_ms,
+                        cost_usd,
+                        price_known
+                    )
+                    VALUES (
+                        %s, %s, 'generate',
+                        %s, %s, %s, %s, %s,
+                        0, false
+                    )
+                    """,
+                    (
+                        workspace_id,
+                        run_id,
+                        call.provider,
+                        call.model,
+                        call.input_tokens or 0,
+                        call.output_tokens or 0,
+                        call.latency_ms,
                     ),
                 )
 
