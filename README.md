@@ -1,6 +1,6 @@
 # Assay
 
-**A multi-tenant retrieval-augmented generation (RAG) platform for tracing answers back to their evidence.**
+**A multi-tenant retrieval-augmented generation (RAG) platform for tracing answers back to their evidence**
 
 Assay ingests workspace documents, compares retrieval strategies, and generates answers with passage-level citations. In verification mode, it checks each claim against the cited text before releasing the answer. If the evidence falls short, Assay can revise the draft within a fixed budget or refuse the question.
 
