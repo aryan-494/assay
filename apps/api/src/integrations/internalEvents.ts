@@ -176,7 +176,7 @@ function citation(value: unknown): InternalCitation {
   };
 }
 
-function final(value: unknown): InternalFinal {
+export function validateInternalFinal(value: unknown): InternalFinal {
   const f = object(value, ["runId", "answer", "refused", "refusalReason", "grounded", "regenerations",
     "truncated", "route", "latencyMs", "citations"]);
   requireValue(Array.isArray(f.citations) && f.citations.length <= 20);
@@ -273,7 +273,7 @@ export class InternalEventValidator {
       }
       case "final": {
         requireValue(this.openStep === null && this.finalized);
-        const data = final(value);
+        const data = validateInternalFinal(value);
         requireValue(data.runId === this.expectedRunId);
         if (!data.refused) requireValue(this.classifications === 1);
         if (!data.refused && data.route === "in_scope") {
