@@ -151,6 +151,7 @@ export const indexConfigs = pgTable("index_configs", {
 	isDefault: boolean("is_default").default(false).notNull(),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 }, (table) => [
+	unique("index_configs_scope_uq").on(table.workspaceId, table.id),
 	uniqueIndex("index_configs_one_default_uq").using("btree", table.workspaceId.asc().nullsLast().op("uuid_ops")).where(sql`is_default`),
 	foreignKey({
 			columns: [table.workspaceId],
@@ -237,6 +238,7 @@ export const conversations = pgTable("conversations", {
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 }, (table) => [
+	unique("conversations_scope_uq").on(table.workspaceId, table.id),
 	index("conversations_ws_idx").using("btree", table.workspaceId.asc().nullsLast().op("timestamptz_ops"), table.updatedAt.desc().nullsFirst().op("timestamptz_ops")),
 	foreignKey({
 			columns: [table.workspaceId],
@@ -259,6 +261,7 @@ export const messages = pgTable("messages", {
 	status: text().default('complete').notNull(),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 }, (table) => [
+	unique("messages_scope_uq").on(table.workspaceId, table.conversationId, table.id),
 	index("messages_conv_idx").using("btree", table.conversationId.asc().nullsLast().op("timestamptz_ops"), table.createdAt.asc().nullsLast().op("timestamptz_ops")),
 	foreignKey({
 			columns: [table.workspaceId],
@@ -272,6 +275,33 @@ export const messages = pgTable("messages", {
 		}).onDelete("cascade"),
 	check("messages_role_check", sql`role = ANY (ARRAY['user'::text, 'assistant'::text, 'system'::text])`),
 	check("messages_status_check", sql`status = ANY (ARRAY['pending'::text, 'streaming'::text, 'complete'::text, 'failed'::text, 'refused'::text])`),
+]);
+
+export const chatTurns = pgTable("chat_turns", {
+	workspaceId: uuid("workspace_id").notNull(),
+	conversationId: uuid("conversation_id").notNull(),
+	userMessageId: uuid("user_message_id").primaryKey().notNull(),
+	assistantMessageId: uuid("assistant_message_id").notNull(),
+	requestId: uuid("request_id").notNull(),
+	indexConfigId: uuid("index_config_id").notNull(),
+	topK: integer("top_k").notNull(),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).default(sql`clock_timestamp()`).notNull(),
+	heartbeatAt: timestamp("heartbeat_at", { withTimezone: true, mode: "string" }).default(sql`clock_timestamp()`).notNull(),
+	errorCode: text("error_code"),
+	finalMetadata: jsonb("final_metadata"),
+}, (table) => [
+	unique("chat_turns_assistant_message_id_key").on(table.assistantMessageId),
+	unique("chat_turns_request_id_key").on(table.requestId),
+	index("chat_turns_conversation_idx").on(table.workspaceId, table.conversationId, table.createdAt.desc(), table.userMessageId.desc()),
+	foreignKey({ columns: [table.workspaceId, table.conversationId], foreignColumns: [conversations.workspaceId, conversations.id], name: "chat_turns_conversation_fk" }).onDelete("cascade"),
+	foreignKey({ columns: [table.workspaceId, table.conversationId, table.userMessageId], foreignColumns: [messages.workspaceId, messages.conversationId, messages.id], name: "chat_turns_user_message_fk" }).onDelete("cascade"),
+	foreignKey({ columns: [table.workspaceId, table.conversationId, table.assistantMessageId], foreignColumns: [messages.workspaceId, messages.conversationId, messages.id], name: "chat_turns_assistant_message_fk" }).onDelete("cascade"),
+	foreignKey({ columns: [table.workspaceId, table.indexConfigId], foreignColumns: [indexConfigs.workspaceId, indexConfigs.id], name: "chat_turns_recipe_fk" }),
+	check("chat_turns_top_k_check", sql`top_k BETWEEN 1 AND 20`),
+	check("chat_turns_error_code_check", sql`error_code ~ '^[a-z][a-z0-9_]{0,63}$'`),
+	check("chat_turns_final_metadata_check", sql`jsonb_typeof(final_metadata) = 'object'`),
+	check("chat_turns_distinct_messages_check", sql`user_message_id <> assistant_message_id`),
+	check("chat_turns_terminal_metadata_check", sql`error_code IS NULL OR final_metadata IS NULL`),
 ]);
 
 export const queryRuns = pgTable("query_runs", {
