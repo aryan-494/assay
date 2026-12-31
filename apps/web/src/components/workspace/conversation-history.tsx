@@ -13,6 +13,7 @@ import {
 import { queryKeys } from "@/lib/query-keys";
 import { uiError } from "@/lib/ui-errors";
 import { useWorkspace } from "./workspace-context";
+import { CitedAnswer, CitationPanel, type SourceSelection, type OpenSource } from "./citation-panel";
 
 const EMPTY_TURNS: Turn[] = [];
 const STEP_LABELS: Record<Step["node"], string> = {
@@ -28,23 +29,14 @@ function Steps({ steps, running }: { steps: readonly Step[]; running: boolean })
     <ol>{steps.map((step, index) => <li key={index}>
       <span className={"step-dot" + (step.durationMs === null ? " active" : "")} aria-hidden="true" />
       <span>{STEP_LABELS[step.node]}</span>
-      <small>{step.durationMs === null ? running ? "Running" : "Interrupted" : step.durationMs + " ms"}</small>
+      <small>{step.durationMs === null ? running ? "Running" : "Status unknown" : step.durationMs + " ms"}</small>
     </li>)}</ol>
   </details>;
 }
 
-function AnswerContent({ turn }: { turn: Turn }) {
-  return <>
-    <p className="chat-answer-text">{turn.answer}</p>
-    {turn.citations.length > 0 && <ul className="chat-inline-sources">{turn.citations.map(c => <li key={c.ordinal}>
-      <strong>[{c.ordinal}] {c.filename}</strong>{c.page !== null && <small> · Page {c.page}</small>}
-      <p>{c.snippet}</p>
-    </li>)}</ul>}
-  </>;
-}
-
-function TurnCard({ item, snapshot, canAsk, cancel }: {
+function TurnCard({ item, snapshot, canAsk, cancel, selected, openSource }: {
   item: ThreadItem; snapshot: ChatSnapshot; canAsk: boolean; cancel: (id: string) => void;
+  selected: SourceSelection | null; openSource: OpenSource;
 }) {
   const { turn, attempt, id } = item;
   const terminal = !!turn && !isActiveTurn(turn);
@@ -68,7 +60,7 @@ function TurnCard({ item, snapshot, canAsk, cancel }: {
       </div>
       {attempt?.progress && <Steps steps={attempt.progress.steps} running={running && attempt.phase === "sending"} />}
       {terminal && turn?.final ? <>
-        <AnswerContent turn={turn} />
+        <CitedAnswer turn={turn} selected={selected} open={openSource} />
         <div className="chat-answer-meta">
           {final!.truncated && <span className="status-pill warning">Truncated answer</span>}
           <span>{(final!.latencyMs / 1000).toFixed(2)} s</span>
@@ -92,6 +84,8 @@ export function ConversationHistory({ cid }: { cid: string }) {
   const controller = useRef<ChatTurnController | null>(null);
   const [snapshot, setSnapshot] = useState<ChatSnapshot>(EMPTY_CHAT);
   const [draft, setDraft] = useState(""), [topK, setTopK] = useState(5);
+  const [selection, setSelection] = useState<SourceSelection | null>(null);
+  const citationTrigger = useRef<HTMLButtonElement | null>(null);
   const [inputError, setInputError] = useState<string | null>(null);
   const scroll = useRef<HTMLDivElement>(null), nearBottom = useRef(true);
   const turnsKey = queryKeys.turns(account, ws.id, cid);
@@ -116,10 +110,24 @@ export function ConversationHistory({ cid }: { cid: string }) {
   }, [api, cache, account, ws.id, cid]);
   useEffect(() => { controller.current?.observeHistory(history); }, [history]);
   const items = threadItems(history, attempt);
+  const accessLost = [detail.error, turns.error].some(error => error instanceof ApiError &&
+    [401,403,404].includes(error.status));
+  const selectedTurn = detail.isSuccess && !accessLost && selection
+    ? items.find(item => item.id === selection.messageId)?.turn : null;
+  const sourceTurn = selectedTurn?.citations.some(c => c.ordinal === selection?.ordinal) ? selectedTurn : null;
+  const openSource: OpenSource = (next, trigger) => {
+    citationTrigger.current = trigger;
+    setSelection(next);
+  };
+  const closeSources = () => {
+    setSelection(null);
+    if (citationTrigger.current?.isConnected) citationTrigger.current.focus({ preventScroll: true });
+    citationTrigger.current = null;
+  };
   const active = history.some(isActiveTurn) || !!attempt && attempt.phase !== "settled";
   const awaitingHistory = attempt?.phase === "settled" && !history.some(t => t.userMessageId === attempt.request.id &&
-    t.question === attempt.request.content && !isActiveTurn(t));
-  const blocked = !canAsk || !detail.isSuccess || !turns.isSuccess || active || awaitingHistory ||
+    t.question === attempt.request.content && (!attempt.acceptedMessageId || t.messageId === attempt.acceptedMessageId) && !isActiveTurn(t));
+  const blocked = accessLost || !canAsk || !detail.isSuccess || !turns.isSuccess || active || awaitingHistory ||
     snapshot.checking || snapshot.stop?.phase === "requesting";
   useEffect(() => {
     if (nearBottom.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
@@ -151,7 +159,7 @@ export function ConversationHistory({ cid }: { cid: string }) {
   return <section className="chat-view" aria-label="Conversation">
     <header className="chat-header">
       <div className="chat-header-title"><Link href={"/" + ws.id + "/chat"}>← Conversations</Link>
-        <h1>{detail.data?.title ?? "Conversation"}</h1></div>
+        <h1>{!accessLost ? detail.data?.title ?? "Conversation" : "Conversation"}</h1></div>
       <button className="button secondary small-button" type="button" onClick={refresh} disabled={detail.isFetching || turns.isFetching}>Refresh</button>
     </header>
     <div className="chat-layout">
@@ -169,9 +177,9 @@ export function ConversationHistory({ cid }: { cid: string }) {
               <span className="chat-empty-mark" aria-hidden="true">A</span>
               <h2>Ask your workspace</h2><p className="muted">Get answers grounded in the documents available to this workspace.</p>
             </div>}
-            {detail.isSuccess && items.map(item => <TurnCard key={item.id} item={item} snapshot={snapshot} canAsk={canAsk}
-              cancel={id => { void controller.current?.cancel(id); }} />)}
-            {attempt && (attempt.phase === "uncertain" || attempt.phase === "waiting" || awaitingHistory) && <div className="panel chat-recovery">
+            {detail.isSuccess && !accessLost && items.map(item => <TurnCard key={item.id} item={item} snapshot={snapshot} canAsk={canAsk}
+              cancel={id => { void controller.current?.cancel(id); }} selected={sourceTurn ? selection : null} openSource={openSource} />)}
+            {!accessLost && attempt && (attempt.phase === "uncertain" || attempt.phase === "waiting" || awaitingHistory) && <div className="panel chat-recovery">
               <h2>{attempt.phase === "uncertain" ? "Confirm the message status" : attempt.phase === "waiting" ? "Waiting for the saved answer" : "Syncing conversation history"}</h2>
               <p className="muted">{attempt.notice ?? (awaitingHistory ? "The terminal answer is available; refresh the saved history before sending another question." :
                 "Check the original message. Reconnecting does not restart generation.")}</p>
@@ -187,7 +195,7 @@ export function ConversationHistory({ cid }: { cid: string }) {
           </div>
         </div>
         <div className="chat-composer">
-          {canAsk ? <form className="chat-composer-inner" onSubmit={send}>
+          {accessLost ? <p className="muted chat-readonly">Conversation unavailable.</p> : canAsk ? <form className="chat-composer-inner" onSubmit={send}>
             <label htmlFor="chat-question" className="chat-composer-label">Your question</label>
             <textarea className="input chat-input" id="chat-question" value={draft} rows={3} maxLength={MAX_QUESTION_CHARS * 2}
               placeholder="Ask a question about your workspace documents…" onChange={event => { setDraft(event.target.value); setInputError(null); }}
@@ -202,6 +210,7 @@ export function ConversationHistory({ cid }: { cid: string }) {
           </form> : <p className="muted chat-readonly">You have read-only access to this workspace.</p>}
         </div>
       </div>
+      {sourceTurn && selection && <CitationPanel turn={sourceTurn} ordinal={selection.ordinal} close={closeSources} />}
     </div>
   </section>;
 }
