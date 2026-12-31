@@ -36,7 +36,22 @@ def main() -> int:
     deps = Deps(settings, ObjectStore(S3Settings.from_worker(settings)), SlowFake(settings.embedding_model))
     shutdown = ShutdownState(settings.shutdown_grace_seconds)
     shutdown.install_signal_handlers()
-    run_worker(settings, deps, workspace_ids=workspaces, shutdown=shutdown)
+
+    # Opt-in test handshake after the real queue poll found no job. The
+    # idle test uses a 0.2 s poll interval, distinct from DB retry backoff.
+    reported_idle = False
+
+    def idle(seconds: float) -> None:
+        nonlocal reported_idle
+        if not reported_idle and seconds == settings.worker_poll_interval_seconds:
+            print("CHAOS_WORKER_IDLE", flush=True)
+            reported_idle = True
+        shutdown.stop.wait(seconds)
+
+    run_worker(
+        settings, deps, workspace_ids=workspaces, shutdown=shutdown,
+        sleep=idle if os.environ.get("CHAOS_REPORT_IDLE") == "1" else None,
+    )
     return 0
 
 

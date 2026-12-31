@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import signal
-import time
 
 import pytest
 from moto.server import ThreadedMotoServer
 
-from chaos.harness import Fleet, TERMINAL, document_text, job_states, run_chaos, wait_until
+from chaos.harness import Fleet, TERMINAL, document_text, job_states, run_chaos, wait_for_worker_idle, wait_until
 from conftest import Seeder
 from evalrag_ai.storage import ObjectStore, S3Settings
 from helpers.env import get_env
@@ -59,12 +58,16 @@ def test_sigterm_when_idle_exits_cleanly_and_quickly(seeder, chaos_env):
     store, env = chaos_env
     t = seeder.tenant()
     fleet = Fleet(env, [str(t.ws)])
-    p = fleet.start("idle")
-    time.sleep(1.5)
-    p.send_signal(signal.SIGTERM)
-    assert p.wait(timeout=10) == 0
-    out = p.stdout.read()
-    assert "shutdown requested" in out and "worker stopped" in out
+    p = fleet.start("idle", LOG_LEVEL="INFO", CHAOS_REPORT_IDLE="1")
+    try:
+        started = wait_for_worker_idle(p)
+        assert p.poll() is None
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=10) == 0
+        out = started + p.stdout.buffer.read()
+        assert b"shutdown requested" in out and b"worker stopped" in out
+    finally:
+        fleet.stop_all()
 
 
 def test_sigterm_during_a_job_lets_it_finish_then_exits(seeder, chaos_env, owner):

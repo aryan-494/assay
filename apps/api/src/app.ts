@@ -21,10 +21,13 @@ import { JobService } from "./modules/jobs/jobs.service";
 import { jobsRouter } from "./modules/jobs/jobs.routes";
 import { workspacesRouter } from "./modules/workspaces/workspaces.routes";
 import { WorkspaceService } from "./modules/workspaces/workspaces.service";
+import { chatRouter } from "./modules/chat/chat.routes";
+import type { ChatRuntime } from "./modules/chat/chat.runtime";
 
-/** Optional collaborators. Without `uploads`, the document and job routes are simply not mounted. */
+/** Optional collaborators. Disabled features are not mounted. */
 export interface AppDeps {
   uploads?: { config: UploadConfig; storage: ObjectStorage };
+  chat?: ChatRuntime;
 }
 
 export interface AppContext {
@@ -95,15 +98,17 @@ export function createApp(config: Config, logger: Logger, deps: AppDeps = {}): A
     } catch {
       return void res.status(503).json({ status: "not_ready", checks: { postgres: "down" } });
     }
+    const checks: Record<string, "ok" | "down"> = { postgres: "ok" };
     if (deps.uploads) {
-      try {
-        await deps.uploads.storage.ping();
-      } catch {
-        return void res.status(503).json({ status: "not_ready", checks: { postgres: "ok", storage: "down" } });
-      }
-      return void res.json({ status: "ready", checks: { postgres: "ok", storage: "ok" } });
+      try { await deps.uploads.storage.ping(); checks.storage = "ok"; }
+      catch { checks.storage = "down"; }
     }
-    res.json({ status: "ready", checks: { postgres: "ok" } });
+    if (deps.chat) {
+      try { checks.ai = await deps.chat.ready() ? "ok" : "down"; }
+      catch { checks.ai = "down"; }
+    }
+    const ready = Object.values(checks).every(v => v === "ok");
+    res.status(ready ? 200 : 503).json({ status: ready ? "ready" : "not_ready", checks });
   });
 
   // 4. rate limit, body parsing, cookies
@@ -126,6 +131,11 @@ export function createApp(config: Config, logger: Logger, deps: AppDeps = {}): A
       }),
     );
     app.use("/v1/workspaces/:ws/jobs", jobsRouter(new JobService(), workspaces, tokens));
+  }
+  if (deps.chat) {
+    app.use("/v1/workspaces/:ws/conversations", chatRouter({
+      ...deps.chat, workspaces, tokens, rateLimitEnabled: config.RATE_LIMIT_ENABLED,
+    }));
   }
   app.use("/v1/workspaces", workspacesRouter(workspaces, tokens));
 
