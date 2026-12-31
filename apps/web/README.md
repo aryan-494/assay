@@ -1,8 +1,10 @@
-# Assay web — verified chat transport core
+# Assay web — authenticated workspace shell
 
-This checkpoint is framework-independent browser TypeScript. It deliberately
-precedes the Next.js app, so the transport can be validated without a new
-dependency graph, browser bundle or build tooling.
+Next.js App Router, React, TanStack Query, React Hook Form and Zod. The
+framework-independent verified chat transport is tested separately. The
+current shell includes sign-in, registration, workspace selection/creation,
+private conversation navigation and read-only durable history. The streaming
+composer and interactive citation panel are the following checkpoint.
 
 ## Boundary
 
@@ -34,9 +36,10 @@ dependencies. Keep the private service out of public ingress.
   check, clean EOF required to publish. No automatic SSE reconnect or retry
   after admission. A connection loss is NOT proof of cancellation/failure.
 
-Auth route guarding, query cache invalidation on identity change, UI
-components, Next rewrites and real browser acceptance are the next phase.
-A server-side redirect based on the refresh cookie is not appropriate
+A client session gate and account-scoped TanStack Query keys protect against
+accidental browser cache reuse. The cache is cleared on identity transitions,
+and the API independently enforces every permission. Next rewrites /v1 paths
+to an operator-configured API origin. A server-side redirect based on the refresh cookie is not appropriate
 because the cookie scope is deliberately `/v1/auth`. Use a client-side
 session gate and preserve API authorization as the security boundary.
 No localStorage/sessionStorage or access-token cookies should be added.
@@ -49,13 +52,45 @@ turn by its user-message UUID, or replay the same ID and unchanged input.
 An explicit Stop calls the cancel endpoint; unmount aborts the browser
 subscriber only. Never generate a new ID as an automatic retry.
 
-## Checks
+## Run locally
 
-From the repository root, with Node 24+ and the API's already-installed
-TypeScript compiler:
+From the repository root:
+
+    pnpm install
+    pnpm --filter web run typecheck
+    pnpm --filter web run test:core
+    pnpm --filter web run build
+
+Start the existing Express API separately on port 4000 with the local
+PostgreSQL and object storage services running. Then:
+
+    pnpm --filter web dev
+
+Open http://127.0.0.1:3000. The web server uses a single validated
+ASSAY_API_ORIGIN (default http://127.0.0.1:4000); set it before the Next build
+and start if the API origin differs. Do not set public environment variables
+for provider credentials or expose the AI service. Auth refresh cookies keep
+the /v1/auth path because the rewrite preserves it. Use HTTPS and secure
+cookies when deployed.
+
+For conversations to be mounted, the API must have AI_SERVICE_URL and its
+separate internal secret configured. Creating and reading conversations do
+not call Gemini. If the private service is down, API readiness reports AI
+down even while conversation management remains possible; answer generation
+cannot succeed in this state.
+
+This shell uses CSS design tokens and responsive layout rather than a
+component library/Tailwind setup. It does not include the interactive composer,
+feedback, trace, upload, evaluation or benchmark UI yet. Browser rendering,
+the complete Next production build, and streaming proxy acceptance must be
+verified in the normal project environment.
+
+## Tests
 
     pnpm --dir apps/api exec tsc --project ../web/tsconfig.core.json
-    node --test apps/web/tests/*.test.mjs
+    pnpm --filter web run typecheck
+    pnpm --filter web run test:core
 
-No new packages, schema changes or secrets required. The tests exercise the
-actual public SSE encoder plus mock fetch, not a real browser or live Gemini.
+Native tests exercise the actual public SSE encoder, malformed streams,
+session rotation, proxy destination, user-scoped query keys and safe UI errors.
+They do not launch Next.js or a browser.
