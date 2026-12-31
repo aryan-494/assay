@@ -7,6 +7,10 @@ import { chatTurns } from "../../src/db/schema";
 import { InternalProtocolError, type InternalFinal, type InternalCitation } from "../../src/integrations/internalEvents";
 import { sendMessageBody } from "../../src/modules/chat/chat.schemas";
 import * as chat from "../../src/modules/chat/chat.repo";
+import { ChatService, type ChatPersistence } from "../../src/modules/chat/chat.service";
+import type { ChatSink, PublicEventName } from "../../src/modules/chat/chat.channel";
+import { AiUpstreamError, type AiClient } from "../../src/integrations/aiClient";
+import { setTimeout as delay } from "node:timers/promises";
 
 const owner = randomUUID(), member = randomUUID(), viewer = randomUUID(), outsider = randomUUID();
 const wsA = randomUUID(), wsB = randomUUID(), cfgA = randomUUID(), cfgB = randomUUID();
@@ -368,5 +372,116 @@ describe("durable verified finalization", () => {
     await expect(chat.failTurn(a, forged, "private db message")).rejects.toMatchObject({ code: "turn_not_active" });
     expect(await chat.failTurn(a, start.identity, "private db message")).toBe(true);
     expect(await view(a, start)).toMatchObject({ status: "failed", errorCode: "internal_error" });
+  });
+});
+
+// Same real tenant fixtures and repository; only the already-tested private
+// AI stream is scripted. No live provider credentials or unscoped DB writes.
+describe("chat stream coordinator with real PostgreSQL", () => {
+  function harness(mode: "success" | "forged" | "cancel" = "success", disconnect = false) {
+    let started: Started | undefined;
+    let opens = 0;
+    const events: { name: PublicEventName; data: unknown }[] = [];
+    const observed: chat.TurnView[] = [];
+    const persistence: ChatPersistence = {
+      ...chat,
+      async prepareTurn(...args) {
+        const admitted = await chat.prepareTurn(...args);
+        if (admitted.kind === "started") started = admitted;
+        return admitted;
+      },
+    };
+    const ai: AiClient = {
+      async open(request, context, signal) {
+        opens++;
+        const attempt = started!;
+        expect(request).toEqual(attempt.request);
+        expect(context).toEqual({ ...a, requestId: attempt.identity.requestId });
+        return {
+          events: (async function* () {
+            await recordRun(a, attempt);
+            yield { name: "run.started" as const, data: { runId: attempt.runId, cache: "none" as const } };
+            if (mode === "cancel") {
+              await new Promise<void>(resolve => {
+                if (signal.aborted) resolve();
+                else signal.addEventListener("abort", () => resolve(), { once: true });
+              });
+              await withTenant(wsA, tx => tx.execute(sql`
+                UPDATE query_runs SET status = 'failed', error = 'cancelled', finished_at = now()
+                WHERE id = ${attempt.runId}
+              `));
+              throw new AiUpstreamError("aborted");
+            }
+            const result = final(attempt, mode === "forged" ? { ...evidenceA, snippet: "fabricated source" } : evidenceA);
+            await persistRun(a, attempt, result);
+            yield { name: "final" as const, data: result };
+          })(),
+          close() {},
+        };
+      },
+    };
+    const service = new ChatService(persistence, ai);
+    const sink: ChatSink = {
+      open() {},
+      async send(name, data) {
+        if (disconnect) return false;
+        events.push({ name, data });
+        if (name === "token" && started) observed.push(await view(a, started));
+        return true;
+      },
+      end() {},
+    };
+    return { service, sink, events, observed, get opens() { return opens; }, get started() { return started!; } };
+  }
+
+  it("publishes only after the paired assistant, citations and run are committed", async () => {
+    const h = harness();
+    const cid = (await chat.createConversation(a)).id;
+    await h.service.submit(a, cid, input(), h.sink);
+    expect(h.events.map(e => e.name)).toEqual(["message.accepted", "run.started", "token", "citations", "message.completed"]);
+    expect(h.observed[0]).toMatchObject({ status: "complete", final: { grounded: true }, citations: [{ documentId: evidenceA.documentId }] });
+    expect(await view(a, h.started)).toMatchObject({ status: "complete", answer: final(h.started).answer });
+    expect(h.service.registry.size).toBe(0);
+  });
+
+  it("continues a disconnected request and replays it without another provider call", async () => {
+    const h = harness("success", true);
+    const cid = (await chat.createConversation(a)).id;
+    const question = input();
+    await h.service.submit(a, cid, question, h.sink);
+    expect(await view(a, h.started)).toMatchObject({ status: "complete", final: { grounded: true } });
+    const replayed: PublicEventName[] = [];
+    await h.service.submit(a, cid, question, { open() {}, async send(name) { replayed.push(name); return true; }, end() {} });
+    expect(replayed).toEqual(["message.accepted", "token", "citations", "message.completed"]);
+    expect(h.opens).toBe(1);
+    expect(await counts(a, h.started)).toEqual({ messages: 2, citations: 1 });
+  });
+
+  it("persists an explicit Stop and never publishes a partial answer", async () => {
+    const h = harness("cancel");
+    const cid = (await chat.createConversation(a)).id;
+    const question = input();
+    const running = h.service.submit(a, cid, question, h.sink);
+    try {
+      const deadline = Date.now() + 3000;
+      while (!h.events.some(e => e.name === "run.started") && Date.now() < deadline) await delay(5);
+      expect(h.events.some(e => e.name === "run.started")).toBe(true);
+      expect(await h.service.cancel(a, cid, question.id)).toEqual({ status: "requested" });
+      await running;
+      expect(await view(a, h.started)).toMatchObject({ status: "failed", errorCode: "cancelled", answer: "", citations: [] });
+      expect(h.events.map(e => e.name)).toEqual(["message.accepted", "run.started", "error"]);
+    } finally {
+      // Ensure a failing test cannot leave the scripted provider waiting forever.
+      h.service.registry.cancel(a, cid, question.id);
+      await running;
+    }
+  });
+
+  it("turns an invalid citation at finalization into a durable opaque failure", async () => {
+    const h = harness("forged");
+    await h.service.submit(a, (await chat.createConversation(a)).id, input(), h.sink);
+    expect(await view(a, h.started)).toMatchObject({ status: "failed", errorCode: "citation_integrity", answer: "", citations: [], final: null });
+    expect(h.events.map(e => e.name)).toEqual(["message.accepted", "run.started", "error"]);
+    expect(h.events.at(-1)?.data).toMatchObject({ code: "citation_integrity", recorded: true });
   });
 });
