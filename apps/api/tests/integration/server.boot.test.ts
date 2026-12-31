@@ -24,7 +24,7 @@ function boot(extra: Record<string, string>) {
   let out = "";
   const child = spawn(process.execPath, ["--import", "tsx", "src/server.ts"], {
     cwd: path.resolve(__dirname, "../.."),
-    env: { ...process.env, ...blankUploads, PORT: String(API_PORT), NODE_ENV: "test", LOG_LEVEL: "info", ...extra },
+    env: { ...process.env, ...blankUploads, AI_SERVICE_URL: "", PORT: String(API_PORT), NODE_ENV: "test", LOG_LEVEL: "info", ...extra },
   });
   children.push(child);
   child.stdout.on("data", (d) => (out += d));
