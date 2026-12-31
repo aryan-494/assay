@@ -86,16 +86,30 @@ containing only the synthetic test corpus. Do not commit them.
 
 ## Evidence and limitations
 
-The author environment syntactically checked the new Python and
-TypeScript files and ran all 56 existing web-core tests. Real PostgreSQL,
-the full installed Next application, and the browser fixture were not
-available there as a combined execution environment; the local test
-results must be recorded before claiming acceptance. The alternate
-pack's test totals and mutation coverage do not apply to this branch.
+Local WSL acceptance completed successfully: six real-service API tests
+and two production Chromium tests passed. Next production build and
+schema drift checks passed. The regular suites reported 356 API tests,
+56 web-core tests and 1,207 Python tests passing; all four worker chaos
+tests passed after the idle-readiness fixture correction. The eight
+opt-in API cases are the six service and two browser cases, not extra
+tests beyond those counts.
+
+If Chromium is installed but fails to load system shared libraries
+(for example libnspr4.so), run the existing local Playwright binary
+with the following command, then rerun the opt-in browser suite:
+
+    "$BROWSER_TOOLS/node_modules/.bin/playwright" install-deps chromium
+
+This installs OS packages and may request sudo. It does not change
+monorepo dependencies. Do not skip browser tests to bypass setup errors.
+
+See [DAY13.md](DAY13.md) for the verified record, architecture and
+operational boundaries. The alternate implementation pack's test
+totals and mutation coverage do not apply to this branch.
 
 This gate does not establish actual Gemini grounding quality, production
 multi-replica cancellation, deployment capacity, end-to-end slow socket
 backpressure, or provider pricing accuracy. Live-provider acceptance
-remains opt-in. Run the regular Python/API/web suites and chaos tests
-before merging the day. Preserve fail-closed verification and existing
-tests if any of these acceptance runs expose a regression.
+remains a separate opt-in check. Run the regular Python/API/web suites
+and chaos tests before merging future changes. Preserve fail-closed
+verification and existing assertions if a regression is discovered.
