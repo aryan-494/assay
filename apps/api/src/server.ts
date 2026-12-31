@@ -1,6 +1,8 @@
 import { createApp } from "./app";
 import { loadConfig } from "./config/env";
 import { loadOptionalUploadConfig } from "./config/uploads";
+import { loadOptionalChatConfig } from "./config/chat";
+import { createChatRuntime } from "./modules/chat/chat.runtime";
 import { closeDb } from "./db/client";
 import { createLogger } from "./lib/logger";
 import { createS3Storage } from "./lib/storage";
@@ -8,9 +10,11 @@ import { sweepTempObjects } from "./modules/documents/documents.sweeper";
 
 let config: ReturnType<typeof loadConfig>;
 let uploadConfig: ReturnType<typeof loadOptionalUploadConfig>;
+let chatConfig: ReturnType<typeof loadOptionalChatConfig>;
 try {
   config = loadConfig();
   uploadConfig = loadOptionalUploadConfig(); // null = uploads not configured
+  chatConfig = loadOptionalChatConfig(config.JWT_ACCESS_SECRET);
 } catch (err) {
   // A readable message, no stack trace: the problem is the environment, not the code.
   console.error((err as Error).message);
@@ -34,7 +38,12 @@ if (storage && uploadConfig?.S3_CREATE_BUCKET) {
     process.exit(1);
   });
 }
-const { app, auth } = createApp(config, logger, uploadConfig && storage ? { uploads: { config: uploadConfig, storage } } : {});
+const chat = chatConfig ? createChatRuntime(chatConfig, config.JWT_ACCESS_SECRET, logger) : undefined;
+const { app, auth } = createApp(config, logger, {
+  ...(uploadConfig && storage ? { uploads: { config: uploadConfig, storage } } : {}),
+  ...(chat ? { chat } : {}),
+});
+logger.info({ chat: Boolean(chat) }, chat ? "chat enabled" : "chat not configured; conversation routes are off");
 logger.info({ uploads: Boolean(storage) }, storage ? "uploads enabled" : "uploads not configured; document routes are off");
 
 const server = app.listen(config.PORT, () => {
@@ -50,8 +59,9 @@ const purge = setInterval(() => {
 }, 3_600_000);
 purge.unref();
 
+let sweep: ReturnType<typeof setInterval> | undefined;
 if (storage) {
-  const sweep = setInterval(() => {
+  sweep = setInterval(() => {
     sweepTempObjects(storage, logger).catch((err) => logger.error({ err }, "temp object sweep failed"));
   }, 3_600_000);
   sweep.unref();
@@ -62,13 +72,26 @@ async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.info({ signal }, "shutting down");
-  const force = setTimeout(() => process.exit(1), 10_000); // never hang forever
-  force.unref();
-  server.close(async () => {
+  // Detached browser streams are not tracked by server.close(). Stop
+  // admission and wait for the registry independently before closing PG.
+  clearInterval(purge);
+  clearInterval(sweep);
+  chat?.service.registry.stopAccepting();
+  const force = setTimeout(() => process.exit(1), 10_000);
+  try {
+    const httpClosed = new Promise<void>((resolve, reject) => {
+      server.close(err => err ? reject(err) : resolve());
+    });
+    server.closeIdleConnections();
+    await Promise.all([httpClosed, chat?.service.registry.drain(chatConfig?.shutdownGraceMs ?? 0)]);
     await closeDb();
+    clearTimeout(force);
     process.exit(0);
-  });
-  server.closeIdleConnections();
+  } catch {
+    clearTimeout(force);
+    logger.error({ code: "shutdown_failed" }, "graceful shutdown failed");
+    process.exit(1);
+  }
 }
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
