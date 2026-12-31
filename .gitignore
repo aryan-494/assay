@@ -12,3 +12,6 @@ node_modules/
 .pnpm-store/
 coverage/
 .local/
+.next/
+next-env.d.ts
+*.tsbuildinfo
