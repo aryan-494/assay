@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import random
+import select
 import signal
 import subprocess
 import sys
@@ -44,6 +45,31 @@ class Fleet:
             if p.poll() is None:
                 p.kill()
             p.wait(timeout=10)
+
+
+def wait_for_worker_idle(p: subprocess.Popen, timeout: float = 20) -> bytes:
+    """Wait for the test-only idle marker after a successful empty queue poll.
+
+    Read only the available pipe bytes, with a bounded deadline. The caller
+    can append the remaining stdout after shutdown without losing log checks.
+    """
+    assert p.stdout is not None
+    output = bytearray()
+    deadline = time.monotonic() + timeout
+    marker = b"CHAOS_WORKER_IDLE\n"
+    while (remaining := deadline - time.monotonic()) > 0:
+        readable, _, _ = select.select([p.stdout], [], [], remaining)
+        if not readable:
+            break
+        block = os.read(p.stdout.fileno(), 4096)
+        if not block:
+            break
+        output.extend(block)
+        if marker in output:
+            return bytes(output)
+        if len(output) > 128 * 1024:
+            raise AssertionError("Excessive worker startup output before readiness")
+    raise AssertionError(f"Worker did not reach idle before SIGTERM (exit={p.poll()})")
 
 
 def job_states(owner, ids) -> list[dict[str, Any]]:
