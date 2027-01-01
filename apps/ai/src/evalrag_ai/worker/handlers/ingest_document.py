@@ -49,6 +49,8 @@ class Deps:
     embedder: EmbeddingProvider
     # Called between phases. Raises OwnershipLost (the job was taken away) or ShutdownRequested (release it).
     checkpoint: Callable[[], None] = _no_checkpoint
+    # Models for `generate_testset` jobs (testgen.handler.TestgenModels). None = this worker does not run those jobs.
+    testgen: Any = None
 
 
 def _vec(v: list[float]) -> str:
