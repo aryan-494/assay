@@ -121,3 +121,16 @@ python -m evalrag_ai.testgen.cli status  --workspace <ws> --name candidates-v1
 - A failed provider call that returns no usage data is not recorded in `llm_calls`; costs are unpriced (`cost_usd = 0`), as elsewhere.
 - No HTTP endpoint or UI to start a job; enqueue is by CLI or SQL. `generate_testset` jobs cannot be cancelled by users yet (set the job `canceled`; the worker stops at its next checkpoint).
 - Sampling loads at most 200,000 chunk rows and parsed texts up to 40 MB each.
+
+## Local post-hardening verification
+
+- Focused Day 14 tests: 256 passed.
+- Python regression: 1463 passed.
+- Worker chaos: 4 passed.
+- API regression: 356 passed, 8 opt-in skipped.
+- API and web TypeScript checks: passed.
+- Mutation testing: 50 killed, zero survivors.
+- Database schema: 31 tables, 314 columns.
+
+Live Gemini generation, real embedding validation, and
+the 200-case candidate dataset remain unverified.
