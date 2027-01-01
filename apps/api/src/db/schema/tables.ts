@@ -480,6 +480,7 @@ export const evalCases = pgTable("eval_cases", {
 	reviewedBy: uuid("reviewed_by"),
 	sourceMessageId: uuid("source_message_id"),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	generation: jsonb(),
 }, (table) => [
 	index("eval_cases_dataset_idx").using("btree", table.datasetId.asc().nullsLast().op("text_ops"), table.reviewStatus.asc().nullsLast().op("text_ops")),
 	foreignKey({
@@ -877,3 +878,21 @@ export const vUsageDaily = pgView("v_usage_daily", {	workspaceId: uuid("workspac
 	p50LatencyMs: doublePrecision("p50_latency_ms"),
 	p95LatencyMs: doublePrecision("p95_latency_ms"),
 }).with({"securityInvoker":true}).as(sql`SELECT workspace_id, date_trunc('day'::text, created_at) AS day, count(*) AS queries, sum(cost_usd) AS total_cost_usd, round(1000::numeric * sum(cost_usd) / NULLIF(count(*), 0)::numeric, 4) AS cost_per_1k_queries_usd, avg((cache_hit <> 'none'::text)::integer) AS cache_hit_rate, avg(refused::integer) AS refusal_rate, percentile_cont(0.5::double precision) WITHIN GROUP (ORDER BY (latency_ms::double precision)) AS p50_latency_ms, percentile_cont(0.95::double precision) WITHIN GROUP (ORDER BY (latency_ms::double precision)) AS p95_latency_ms FROM query_runs WHERE source = 'chat'::text AND status = 'succeeded'::text GROUP BY workspace_id, (date_trunc('day'::text, created_at))`);
+export const testgenAttempts = pgTable("testgen_attempts", {
+	workspaceId: uuid("workspace_id").notNull(),
+	datasetId: uuid("dataset_id").notNull(),
+	candidateKey: text("candidate_key").notNull(),
+	caseType: text("case_type").notNull(),
+	outcome: text().notNull(),
+	reason: text(),
+	caseId: uuid("case_id"),
+	jobId: uuid("job_id"),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	primaryKey({ columns: [table.datasetId, table.candidateKey], name: "testgen_attempts_pkey" }),
+	index("testgen_attempts_workspace_idx").using("btree", table.workspaceId.asc().nullsLast().op("uuid_ops"), table.datasetId.asc().nullsLast().op("uuid_ops"), table.outcome.asc().nullsLast().op("text_ops")),
+	foreignKey({ columns: [table.workspaceId], foreignColumns: [workspaces.id], name: "testgen_attempts_workspace_id_fkey" }).onDelete("cascade"),
+	foreignKey({ columns: [table.datasetId], foreignColumns: [evalDatasets.id], name: "testgen_attempts_dataset_id_fkey" }).onDelete("cascade"),
+	foreignKey({ columns: [table.caseId], foreignColumns: [evalCases.id], name: "testgen_attempts_case_id_fkey" }).onDelete("set null"),
+	foreignKey({ columns: [table.jobId], foreignColumns: [jobs.id], name: "testgen_attempts_job_id_fkey" }).onDelete("set null"),
+]);

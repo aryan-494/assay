@@ -24,6 +24,7 @@ from evalrag_ai.core.logging import kv, setup_logging
 from evalrag_ai.db.tenant import connect
 from evalrag_ai.ingestion.errors import OwnershipLost, ShutdownRequested
 from evalrag_ai.providers.embeddings import build_embedding_provider
+from evalrag_ai.providers.llm import LLMConfigError
 from evalrag_ai.storage import ObjectStore, S3Settings
 from evalrag_ai.worker.handlers.ingest_document import Deps, run_ingest_job
 from evalrag_ai.worker.heartbeat import Heartbeat
@@ -52,10 +53,21 @@ def _make_checkpoint(heartbeat: Heartbeat, shutdown: ShutdownState) -> Callable[
     return checkpoint
 
 
+def handlers_for(deps: Deps) -> dict[str, Handler]:
+    """Job types this worker claims. `generate_testset` only when generation models are configured (opt-in, it spends model calls)."""
+    handlers = dict(HANDLERS)
+    if deps.testgen is not None:
+        from evalrag_ai.testgen.handler import run_testgen_job
+
+        handlers["generate_testset"] = run_testgen_job
+    return handlers
+
+
 def run_worker(
     settings: WorkerSettings, deps: Deps, *, once: bool = False, max_jobs: int | None = None,
     worker_id: str | None = None, workspace_ids: Sequence[UUID] | None = None,
     sleep: Callable[[float], None] | None = None, shutdown: ShutdownState | None = None,
+    handlers: dict[str, Handler] | None = None,
 ) -> int:
     """Process jobs until the queue is empty (`once`), `max_jobs` is reached, shutdown is requested, or forever.
 
@@ -66,7 +78,8 @@ def run_worker(
     idle = sleep or (lambda seconds: shutdown.stop.wait(seconds))
     url = settings.database_url_worker.get_secret_value()
     heartbeat = Heartbeat(url, worker_id, settings.heartbeat_interval_seconds)
-    types = tuple(HANDLERS)
+    handlers = handlers if handlers is not None else handlers_for(deps)
+    types = tuple(handlers)
     conn: psycopg.Connection | None = None
     handled = db_failures = 0
     last_reap = float("-inf")
@@ -111,7 +124,7 @@ def run_worker(
             job_deps = dataclasses.replace(deps, checkpoint=_make_checkpoint(heartbeat, shutdown))
             heartbeat.start(job.id)
             try:
-                outcome = HANDLERS[job.type](conn, job, worker_id, job_deps)
+                outcome = handlers[job.type](conn, job, worker_id, job_deps)
             finally:
                 heartbeat.stop()
             log.info("job handled " + kv(job=job.id, outcome=outcome))
@@ -127,6 +140,13 @@ def run_worker(
     return handled
 
 
+def _load_testgen():
+    """Generation models, only when TESTGEN_ENABLED=true. Misconfiguration is fatal at startup, never a silent fallback."""
+    from evalrag_ai.testgen.handler import load_testgen_models
+
+    return load_testgen_models()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="evalrag_ai.worker.main", description="Assay ingestion worker")
     parser.add_argument("--once", action="store_true", help="process the jobs that are due now, then exit")
@@ -136,10 +156,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         settings = load_settings()
         embedder = build_embedding_provider(settings)
-    except SettingsError as exc:
+        testgen = _load_testgen()
+    except (SettingsError, LLMConfigError) as exc:
         print(exc, file=sys.stderr)
         return 1
-    deps = Deps(settings, ObjectStore(S3Settings.from_worker(settings)), embedder)
+    deps = Deps(settings, ObjectStore(S3Settings.from_worker(settings)), embedder, testgen=testgen)
     shutdown = ShutdownState(settings.shutdown_grace_seconds)
     shutdown.install_signal_handlers()
     run_worker(settings, deps, once=args.once, max_jobs=args.max_jobs, shutdown=shutdown)

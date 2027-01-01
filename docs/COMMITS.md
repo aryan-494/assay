@@ -15,3 +15,40 @@
 7. `test(ai): end-to-end ingest check and docs`
    files: scripts/e2e_ingest.py, Dockerfile.worker, docs/DAY5.md  ·  verify: `python scripts/e2e_ingest.py`
 Never commit `.env`. `__pycache__` and `.pytest_cache` belong in .gitignore.
+
+
+---
+
+# Day 14 commits (Conventional Commits, in this order; branch `feat/day14-testset-generation`)
+
+Each commit is a patch in `patches/` that applies on top of the previous one. Tests are committed after the code they cover (commits 11 to 13); commits 1 to 10 were each checked with `python -m compileall` / imports, and the whole series with the full suites. Run from the repo root.
+
+1. `feat(db): add testgen_attempts and eval_cases.generation (migration 0003)`
+   files: apps/api/src/db/migrations/0003_testset_generation.sql, apps/api/src/db/schema/tables.ts  ·  verify: `pnpm db:migrate && pnpm db:check` (31 tables, 314 columns)
+2. `feat(ai): add validated generation parameters, settings, errors and versioned prompts`
+   files: testgen/{__init__,errors,params,settings,prompts}.py, testgen/prompts/v1/*.md  ·  verify: `python -c "import evalrag_ai.testgen.params, evalrag_ai.testgen.prompts"`
+3. `feat(ai): add strict critic and generator parsers and deterministic question filters`
+   files: testgen/{schemas,checks}.py  ·  verify: import
+4. `feat(ai): ground model quotes to exact, unambiguous document character spans`
+   files: testgen/grounding.py  ·  verify: import
+5. `feat(ai): add stratified sampling and exact plus semantic question de-duplication`
+   files: testgen/{sampling,dedup}.py  ·  verify: import
+6. `feat(ai): add bounded strict JSON model calls with repair and a per-job call ledger`
+   files: testgen/llmcall.py  ·  verify: import
+7. `feat(ai): add tenant-scoped persistence for generated cases and a bounded object read`
+   files: testgen/store.py, storage.py  ·  verify: import
+8. `feat(ai): add the candidate generation loop`
+   files: testgen/generator.py  ·  verify: import
+9. `feat(ai): add the generate_testset job handler, opt-in worker wiring and idempotent enqueue`
+   files: testgen/{handler,enqueue}.py, worker/main.py, worker/handlers/ingest_document.py  ·  verify: `pytest tests/integration/test_worker_loop.py`
+10. `feat(ai): add operator CLI and opt-in live acceptance script`
+    files: testgen/cli.py, tests/manual/testgen_live.py  ·  verify: `python -m evalrag_ai.testgen.cli --help`
+11. `test(ai): add unit tests for parameters, parsers, grounding, sampling, dedup and the repair loop`
+    files: tests/unit/test_testgen_unit.py  ·  verify: `pytest tests/unit/test_testgen_unit.py` (176)
+12. `test(ai): add job, safety, isolation, recovery and CLI integration tests with a scripted model`
+    files: tests/helpers/testgen_env.py, tests/integration/test_testgen_{job,safety,cli}.py  ·  verify: `pytest tests/integration/test_testgen_*.py` (74)
+13. `test: add Day 14 mutation runner`
+    files: scripts/mutation_day14.py  ·  verify: `python scripts/mutation_day14.py --list`
+14. `docs: add Day 14 design, mutation results and configuration`
+    files: docs/{DAY14,MUTATION-DAY14,COMMITS}.md, .env.example
+Never commit `.env` or `node_modules`.
