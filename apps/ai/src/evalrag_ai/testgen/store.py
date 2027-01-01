@@ -177,8 +177,18 @@ def nearest_chunks(
     return [(ChunkRow(r["id"], r["document_id"], r["ordinal"], r["n"]), float(r["sim"])) for r in rows]
 
 
-def persist_attempt(conn: psycopg.Connection, ws: UUID, dataset_id: UUID, job_id: UUID, key: str, case_type: str, reason: str) -> None:
+def _lock_writable_dataset(conn: psycopg.Connection, dataset_id: UUID, job_id: UUID, worker_id: str) -> None:
+    # Both accepted and rejected paths use the same lock order. A freeze or
+    # reaper handoff cannot race the actual candidate write.
+    ds = conn.execute("SELECT id, kind, frozen_at, created_by FROM eval_datasets WHERE id = %s FOR UPDATE", (dataset_id,)).fetchone()
+    _dataset_or_raise(ds)
+    if conn.execute("SELECT 1 FROM jobs WHERE id = %s AND status = 'running' AND locked_by = %s FOR UPDATE", (job_id, worker_id)).fetchone() is None:
+        raise OwnershipLost  # rolls back: a stale worker writes nothing
+
+
+def persist_attempt(conn: psycopg.Connection, ws: UUID, dataset_id: UUID, job_id: UUID, key: str, case_type: str, reason: str, *, worker_id: str) -> None:
     with tenant_tx(conn, ws):
+        _lock_writable_dataset(conn, dataset_id, job_id, worker_id)
         conn.execute(
             """INSERT INTO testgen_attempts (workspace_id, dataset_id, candidate_key, case_type, outcome, reason, job_id)
                VALUES (%s, %s, %s, %s, 'rejected', %s, %s) ON CONFLICT (dataset_id, candidate_key) DO NOTHING""",
@@ -206,10 +216,7 @@ def persist_case(
     alive and unchanged, the type quota and per-document cap are not exceeded, and the question is not a duplicate.
     """
     with tenant_tx(conn, ws):
-        ds = conn.execute("SELECT id, kind, frozen_at, created_by FROM eval_datasets WHERE id = %s FOR UPDATE", (dataset_id,)).fetchone()
-        _dataset_or_raise(ds)
-        if conn.execute("SELECT 1 FROM jobs WHERE id = %s AND status = 'running' AND locked_by = %s", (job_id, worker_id)).fetchone() is None:
-            raise OwnershipLost  # rolls back: a stale worker writes nothing
+        _lock_writable_dataset(conn, dataset_id, job_id, worker_id)
         ids = sorted({s.document_id for s in spans} | {anchor_doc}, key=str)
         live = conn.execute(
             "SELECT id, parse_version, parsed_text_key, content_sha256 FROM documents WHERE id = ANY(%s) AND deleted_at IS NULL FOR SHARE", (ids,)

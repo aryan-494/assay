@@ -124,8 +124,26 @@ def test_budget_counts_calls_of_earlier_attempts_of_the_same_job(env, owner, wor
     gen = PolicyLLM(owner=owner)
     enq, job = go(env, owner, worker_conn, settings, s3, gen, params={"maxLlmCalls": 6})
     with tenant_tx(worker_conn, t.ws):
-        ledger = Ledger(worker_conn, t.ws, job["id"], 6, time.monotonic() + 60)
+        ledger = Ledger(worker_conn, t.ws, job["id"], 6, time.monotonic() + 60, worker_id="w-after")
     assert ledger.calls == 6
+
+
+def test_provider_failures_consume_the_durable_call_budget(env, owner, worker_conn, settings, s3):
+    from evalrag_ai.providers.llm import LLMBlocked
+
+    t, _ = env
+    gen = PolicyLLM(owner=owner)
+    gen.overrides["gen_single"] = lambda *_: LLMBlocked("blocked")
+    enq, job = go(env, owner, worker_conn, settings, s3, gen, params={
+        "target": 4, "mix": {"single_hop": 1, "multi_hop": 0, "unanswerable": 0}, "maxLlmCalls": 2,
+    })
+    assert job["status"] == "succeeded" and "stop=model_call_budget" in job["last_error"]
+    assert len(gen.requests) == 2
+    assert cases(owner, t, enq.dataset_id) == []
+    with tenant_tx(owner, t.ws):
+        rows = owner.execute("SELECT input_tokens, output_tokens, latency_ms, price_known FROM llm_calls WHERE job_id = %s", (job["id"],)).fetchall()
+    assert len(rows) == 2
+    assert all(r["input_tokens"] == r["output_tokens"] == 0 and r["latency_ms"] is None and not r["price_known"] for r in rows)
 
 
 def test_max_candidates_bound(env, owner, worker_conn, settings, s3):

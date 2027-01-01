@@ -294,14 +294,16 @@ def test_question_index_exact_and_semantic():
 class FakeLedger:
     def __init__(self, max_calls=10):
         self.calls, self.max_calls, self.recorded = 0, max_calls, []
+        self.deadline = time.monotonic() + 60
 
-    def reserve(self):
+    def reserve(self, purpose, llm):
         if self.calls >= self.max_calls:
             raise BudgetExceeded("model_calls")
-
-    def record(self, purpose, llm, done, latency):
         self.calls += 1
-        self.recorded.append(purpose)
+        return self.calls
+
+    def record(self, call_id, done, latency):
+        self.recorded.append(call_id)
 
 
 class Script:
@@ -356,6 +358,28 @@ def test_budget_stops_repairs():
     with pytest.raises(BudgetExceeded):
         call(Script("bad", "bad"), ledger, repairs=1)
     assert ledger.calls == 1
+
+
+def test_truncated_response_consumes_budget_and_records_usage():
+    ledger = FakeLedger(max_calls=1)
+    llm = Script('{"ok": true}', finish="length")
+    with pytest.raises(BudgetExceeded):
+        call(llm, ledger, repairs=1)
+    assert len(llm.requests) == 1 and ledger.calls == 1 and ledger.recorded == [1]
+
+
+def test_call_deadline_does_not_exceed_job_deadline():
+    ledger = FakeLedger()
+    ledger.deadline = time.monotonic() + 2
+    deadlines = []
+
+    class DeadlineScript(Script):
+        def stream(self, request):
+            deadlines.append(request.deadline)
+            yield from super().stream(request)
+
+    assert call(DeadlineScript('{"ok": true}'), ledger, repairs=0)["ok"]
+    assert deadlines == [ledger.deadline]
 
 
 def test_checkpoint_runs_before_every_call():

@@ -1,7 +1,7 @@
 """The generation loop: sample -> generate -> ground -> filter -> de-duplicate -> critique -> persist, one candidate at a time.
 
-Bounded by construction: candidates, model calls and wall-clock time all have hard limits (params.py), every model call
-has a token and time limit, and the loop is sequential. Candidate failures are isolated: one bad candidate (malformed
+Candidates and logical model calls are capped (params.py); each model call has a token limit and a deadline
+clipped to the run deadline. The loop is sequential. Candidate failures are isolated: one bad candidate (malformed
 output, fabricated evidence, a blocked prompt) is recorded and the run continues. Only a provider that keeps failing
 stops the run, and then retryably, with all progress kept.
 """
@@ -121,7 +121,7 @@ class TestsetGenerator:
             raise TestgenError("No passages of a usable length exist for this index recipe.")
         self.rows_by_id = {r.chunk_id: r for r in rows}
         self.doc_cap = document_cap(p.target, len({r.document_id for r in rows}), p.max_doc_share)
-        self.ledger = Ledger(rt.conn, self.ws, self.rt.job_id, p.max_llm_calls, rt.clock() + p.max_runtime_seconds)
+        self.ledger = Ledger(rt.conn, self.ws, self.rt.job_id, p.max_llm_calls, rt.clock() + p.max_runtime_seconds, worker_id=rt.worker_id)
         self.index = QuestionIndex(rt.embedder, p.dedup.semantic_threshold)
         for q in existing.questions:
             self.index.add(q, self.index.embed(rt.conn, self.ws, q))
@@ -196,9 +196,9 @@ class TestsetGenerator:
             self._reject(case_type, key, outcome.rejected)
 
     def _reject(self, case_type: str, key: str, reason: str) -> None:
+        store.persist_attempt(self.rt.conn, self.ws, self.p.dataset_id, self.rt.job_id, key, case_type, reason, worker_id=self.rt.worker_id)
         self.summary.rejected[reason] = self.summary.rejected.get(reason, 0) + 1
         self.decided.add(key)
-        store.persist_attempt(self.rt.conn, self.ws, self.p.dataset_id, self.rt.job_id, key, case_type, reason)
 
     def _call(self, role: str, purpose: str, prompt: str, payload: dict, parser) -> Any:
         s = self.rt.settings

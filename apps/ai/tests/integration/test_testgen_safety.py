@@ -574,6 +574,46 @@ def _running_job(owner, t, worker="w1"):
         ).fetchone()["id"]
 
 
+def test_unfinished_reservation_survives_worker_handoff(env, owner, worker_conn):
+    import time
+    from evalrag_ai.ingestion.errors import OwnershipLost
+    from evalrag_ai.testgen.errors import BudgetExceeded
+    from evalrag_ai.testgen.llmcall import Ledger
+
+    t, _ = env
+    job = _running_job(owner, t)
+    llm = PolicyLLM()
+    old = Ledger(worker_conn, t.ws, job, 1, time.monotonic() + 60, worker_id="w1")
+    old.reserve("testgen", llm)  # simulate death after reserve and before usage is returned
+    with tenant_tx(owner, t.ws):
+        owner.execute("UPDATE jobs SET locked_by = 'w2' WHERE id = %s", (job,))
+    with pytest.raises(OwnershipLost):
+        old.reserve("testgen", llm)
+    new = Ledger(worker_conn, t.ws, job, 1, time.monotonic() + 60, worker_id="w2")
+    assert new.calls == 1
+    with pytest.raises(BudgetExceeded):
+        new.reserve("testgen", llm)
+
+
+@pytest.mark.parametrize("change", ["stolen", "frozen"])
+def test_rejected_attempt_cannot_be_persisted_after_ownership_loss_or_freeze(env, owner, worker_conn, change):
+    from evalrag_ai.ingestion.errors import OwnershipLost
+
+    t, _ = env
+    with tenant_tx(owner, t.ws):
+        ds = owner.execute("INSERT INTO eval_datasets (workspace_id, name, kind, created_by) VALUES (%s, 'd', 'synthetic', %s) RETURNING id", (t.ws, t.user)).fetchone()["id"]
+    job = _running_job(owner, t)
+    with tenant_tx(owner, t.ws):
+        if change == "stolen":
+            owner.execute("UPDATE jobs SET locked_by = 'w2' WHERE id = %s", (job,))
+        else:
+            owner.execute("UPDATE eval_datasets SET frozen_at = now() WHERE id = %s", (ds,))
+    with pytest.raises(OwnershipLost if change == "stolen" else DatasetUnavailable):
+        store.persist_attempt(worker_conn, t.ws, ds, job, uuid.uuid4().hex * 2, "single_hop", "llm_bad_response", worker_id="w1")
+    with tenant_tx(owner, t.ws):
+        assert owner.execute("SELECT count(*) AS n FROM testgen_attempts WHERE dataset_id = %s", (ds,)).fetchone()["n"] == 0
+
+
 def _persist_args(owner, worker_conn, t, dataset_id, job_id, **over):
     docs = store.documents_for_recipe(worker_conn, t.ws, t.cfg)
     anchor = next(iter(docs))

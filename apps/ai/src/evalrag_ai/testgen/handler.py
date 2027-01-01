@@ -1,8 +1,8 @@
 """Handler for `generate_testset` jobs. Same contract as `run_ingest_job`: returns what happened to the job.
 
-Transaction boundaries: every database statement runs in its own short tenant transaction (see store.py and
-llmcall.Ledger). No transaction is held across a model, embedding or object-storage call. The only multi-statement
-write is persist_case: case + evidence + attempt, atomically, under a lock on the dataset row.
+Transaction boundaries: database operations run in short tenant transactions (see store.py and llmcall.Ledger).
+No transaction is held across a model, embedding or object-storage call. Call reservations serialize on the job row;
+candidate writes lock the dataset and job rows, and accepted cases persist evidence and attempts atomically.
 
 Outcomes: 'succeeded' (including a partial run that ended on a budget; the summary is in jobs.last_error), 'failed',
 'retrying', 'dead', 'released', 'abandoned'. Progress is never lost: decided candidates are in testgen_attempts and
