@@ -60,7 +60,7 @@ MUTATIONS = [
     M("c-unans-on-topic", "testgen/schemas.py", "    if not c.on_topic:", "    if False:", (SAFE,)),
     # --- model-call loop
     M("repair-unbounded", "testgen/llmcall.py", "for attempt in range(repairs + 1):", "for attempt in range(repairs + 2):", (UNIT, SAFE)),
-    M("ledger-budget", "testgen/llmcall.py", "        if self.calls >= self.max_calls:", "        if False:", (UNIT, JOB)),
+    M("ledger-budget", "testgen/llmcall.py", "            if self.calls >= self.max_calls:", "            if False:", (UNIT, JOB)),
     M("ledger-counts-previous-attempts", "testgen/llmcall.py", 'conn.execute("SELECT count(*) AS n FROM llm_calls WHERE job_id = %s", (job_id,)).fetchone()["n"]', "0", (JOB,)),
     M("ledger-records-job", "testgen/llmcall.py", "(self._ws, self._job, purpose,", "(self._ws, None, purpose,", (JOB,)),
     M("truncated-accepted", "testgen/llmcall.py", 'if done.finish_reason == "length":', "if False:", (UNIT,)),
@@ -77,7 +77,7 @@ MUTATIONS = [
     M("doc-cap-enforced", "testgen/store.py", "        if n_doc >= doc_cap:", "        if False:", (SAFE,)),
     # --- the single write transaction
     M("persist-quota", "testgen/store.py", "        if n_type >= quota:", "        if False:", (SAFE,)),
-    M("persist-ownership", "testgen/store.py", "            raise OwnershipLost  # rolls back: a stale worker writes nothing", "            pass", (SAFE,)),
+    M("persist-ownership", "testgen/store.py", "        raise OwnershipLost  # rolls back: a stale worker writes nothing", "        pass", (SAFE,)),
     M("persist-frozen", "testgen/store.py", '    if r["frozen_at"] is not None:\n        raise DatasetUnavailable("The dataset is frozen.")', "    pass", (SAFE,)),
     M("persist-synthetic-only", "testgen/store.py", '    if r["kind"] != "synthetic":', "    if False:", (SAFE,)),
     M("persist-source-unchanged", "testgen/store.py", 'if r is None or r["parse_version"] != docs[d].parse_version', "if False and r is None or r[\"parse_version\"] != docs[d].parse_version", (SAFE,)),
