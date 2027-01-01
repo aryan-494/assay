@@ -73,6 +73,21 @@ class ObjectStore:
             raise StorageError("The stored file does not match its recorded SHA-256 (corrupted or wrong object).")
         return body
 
+    def get_bytes_bounded(self, key: str, *, max_bytes: int) -> bytes:
+        """Download one object of unknown size, refusing anything larger than `max_bytes` (used for derived objects such as parsed text)."""
+        try:
+            body = self._client.get_object(Bucket=self.bucket, Key=key)["Body"].read(max_bytes + 1)
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            if code in ("NoSuchKey", "404", "NotFound"):
+                raise StorageError("The parsed document text is missing from object storage.") from None
+            raise StorageError(f"Object storage returned an error ({code or 'unknown'}).", retryable=_transient(exc)) from None
+        except BotoCoreError as exc:
+            raise StorageError(f"Could not reach object storage ({type(exc).__name__}).", retryable=True) from None
+        if len(body) > max_bytes:
+            raise StorageError("The stored object is larger than the allowed maximum.")
+        return body
+
     def put_bytes(self, key: str, data: bytes, content_type: str) -> None:
         try:
             self._client.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type)
