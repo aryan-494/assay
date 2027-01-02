@@ -11,6 +11,9 @@ export const PERMISSIONS = {
   "chat:ask": "member",
   "document:write": "member",
   "eval:run": "member",
+  "eval:read": "viewer", // dataset list, cases, evidence, golden export
+  "eval:review": "member", // edit, approve, reject, reopen candidate cases
+  "eval:freeze": "admin", // promote approved cases into an immutable golden dataset
   "config:manage": "admin", // index configs, budgets
   "workspace:update": "admin",
   "member:manage": "admin",

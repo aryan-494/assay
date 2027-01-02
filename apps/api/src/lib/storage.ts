@@ -1,6 +1,7 @@
 import {
   CopyObjectCommand,
   CreateBucketCommand,
+  GetObjectCommand,
   DeleteObjectCommand,
   HeadBucketCommand,
   HeadObjectCommand,
@@ -24,6 +25,15 @@ export interface ObjectStorage {
   listOlderThan(prefix: string, cutoff: Date, limit: number): Promise<string[]>;
   /** Throws if the bucket is unreachable. Backs /readyz. */
   ping(): Promise<void>;
+  /** Reads a whole object, never more than `maxBytes` (throws ObjectTooLargeError past it). null when the key does not exist. */
+  getBytes(key: string, maxBytes: number): Promise<Buffer | null>;
+}
+
+export class ObjectTooLargeError extends Error {
+  constructor(readonly maxBytes: number) {
+    super(`object is larger than ${maxBytes} bytes`);
+    this.name = "ObjectTooLargeError";
+  }
 }
 
 export interface S3Settings {
@@ -115,6 +125,35 @@ export function createS3Storage(settings: S3Settings): S3Storage {
       guard(async () => {
         await client.send(new HeadBucketCommand({ Bucket }));
       }),
+    async getBytes(key, maxBytes) {
+      let out;
+      try {
+        out = await client.send(new GetObjectCommand({ Bucket, Key: key }));
+      } catch (err) {
+        if (isNotFound(err)) return null;
+        throw new StorageUnavailableError(err);
+      }
+      if ((out.ContentLength ?? 0) > maxBytes) {
+        (out.Body as Readable | undefined)?.destroy();
+        throw new ObjectTooLargeError(maxBytes);
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      try {
+        for await (const chunk of out.Body as Readable) {
+          size += (chunk as Buffer).length;
+          if (size > maxBytes) {
+            (out.Body as Readable).destroy();
+            throw new ObjectTooLargeError(maxBytes);
+          }
+          chunks.push(chunk as Buffer);
+        }
+      } catch (err) {
+        if (err instanceof ObjectTooLargeError) throw err;
+        throw new StorageUnavailableError(err);
+      }
+      return Buffer.concat(chunks);
+    },
     async ensureBucket() {
       try {
         await client.send(new HeadBucketCommand({ Bucket }));
