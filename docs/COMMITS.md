@@ -52,3 +52,22 @@ Each commit is a patch in `patches/` that applies on top of the previous one. Te
 14. `docs: add Day 14 design, mutation results and configuration`
     files: docs/{DAY14,MUTATION-DAY14,COMMITS}.md, .env.example
 Never commit `.env` or `node_modules`.
+
+---
+
+# Day 15 commit plan (dataset review, freezing, golden export)
+
+Apply the patches in `Day15-Implementation-Pack/patches/` in order with `git apply`; each is one conventional commit.
+
+1. `feat(db): add review, revision and golden-provenance columns with DB-enforced freeze invariants` (migration 0004, schema/tables.ts)
+2. `feat(api): add eval permissions, bounded object read and pg error helper` (permissions.ts, storage.ts, db/errors.ts)
+3. `feat(api): add canonical JSON, schemas and evidence inspection for dataset review` (eval.canonical/schemas/evidence)
+4. `feat(api): add review service with optimistic concurrency and tenant-scoped reads` (eval.repo, eval.service)
+5. `feat(api): add golden promotion, export and routes` (eval.golden, eval.routes, app.ts)
+6. `test(api): add unit, integration, race and invariant tests for review and freeze` (helpers, tests)
+7. `feat(web): add strict eval contract, logic, client methods and cache keys`
+8. `feat(web): add evaluation list, dataset view, case review and navigation`
+9. `test(web): add evaluation logic and client tests`
+10. `test(e2e): add opt-in Chromium acceptance for the review and freeze flow`
+11. `test: add Day 15 mutation runner and adapt two Day 14 fixtures to golden provenance`
+12. `docs: add Day 15 design, mutation results and commit plan`
