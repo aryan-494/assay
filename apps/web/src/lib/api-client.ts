@@ -4,14 +4,21 @@
  */
 import { array, check, code, integer, parseConversation, parseSession, parseTurn, parseWorkspace,
   ProtocolError, record, string, uuid, type Session, type Turn, type User } from "./chat-contract.ts";
+import { parseCaseDetail, parseCasePage, parseDatasetDetail, parseDatasetPage, parseProblems, parsePromoteResult,
+  type CaseType, type Problem, type ReviewStatus } from "./eval-contract.ts";
+import { verifyGoldenExport } from "./eval-logic.ts";
 import { readChatStream, type StreamProgress, type StreamResult } from "./chat-stream.ts";
 
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
-  constructor(status: number, errorCode: string) {
+  /** Bounded, validated detail the API attaches to some 409s; never raw server text. */
+  readonly problems: Problem[];
+  readonly currentRevision: number | null;
+  constructor(status: number, errorCode: string, extra: { problems?: Problem[]; currentRevision?: number | null } = {}) {
     super("Request could not be completed (" + errorCode + ").");
     this.name = "ApiError"; this.status = status; this.code = errorCode;
+    this.problems = extra.problems ?? []; this.currentRevision = extra.currentRevision ?? null;
   }
 }
 export type Fetcher = (path: string, init: RequestInit) => Promise<Response>;
@@ -60,12 +67,40 @@ async function json(response: Response): Promise<unknown> {
     reader.releaseLock();
   }
 }
+/** Bounded text read for downloads whose exact bytes matter (golden export). */
+async function bodyText(response: Response, maxBytes: number): Promise<string> {
+  if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "") || !response.body) { discard(response); throw new ProtocolError(); }
+  const reader = response.body.getReader(), decoder = new TextDecoder("utf-8", { fatal: true });
+  let size = 0, ended = false;
+  const parts: string[] = [];
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) { ended = true; break; }
+      size += chunk.value.byteLength;
+      check(size <= maxBytes);
+      parts.push(decoder.decode(chunk.value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+    return parts.join("");
+  } catch { throw new ProtocolError(); }
+  finally {
+    if (!ended) void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
 async function failure(response: Response): Promise<ApiError> {
   // Surface only a bounded machine code; never include raw upstream or
   // authentication payloads in errors, logs, toasts or exception messages.
   let errorCode = "request_failed";
-  try { errorCode = code(record(await json(response)).code); } catch { /* generic error */ }
-  return new ApiError(response.status, errorCode);
+  const extra: { problems?: Problem[]; currentRevision?: number | null } = {};
+  try {
+    const body = record(await json(response));
+    errorCode = code(body.code);
+    try { if (body.problems !== undefined) extra.problems = parseProblems(body.problems); } catch { /* ignore malformed detail */ }
+    try { if (body.currentRevision !== undefined) extra.currentRevision = integer(body.currentRevision, 1, 1_000_000); } catch { /* ignore */ }
+  } catch { /* generic error */ }
+  return new ApiError(response.status, errorCode, extra);
 }
 function items<T>(value: unknown, parse: (v: unknown) => T, limit = LIMIT): T[] {
   return array(record(value, ["items"]).items, limit, parse);
@@ -125,7 +160,7 @@ export class BrowserApi {
     this.authQueue = pending.catch(() => undefined);
     return pending;
   }
-  private async raw(path: string, method: "GET" | "POST", body: string | undefined,
+  private async raw(path: string, method: "GET" | "POST" | "PATCH", body: string | undefined,
     signal: AbortSignal, token?: string, auth = false): Promise<Response> {
     // All call sites build a fixed /v1 path; do not accept arbitrary URL input.
     check(path.startsWith("/v1/") && !path.startsWith("//") && !path.includes("\\"));
@@ -209,7 +244,7 @@ export class BrowserApi {
     });
   }
 
-  private async authorized(path: string, method: "GET" | "POST", data?: unknown,
+  private async authorized(path: string, method: "GET" | "POST" | "PATCH", data?: unknown,
     caller?: AbortSignal, timeout = REQUEST_TIMEOUT): Promise<{ response: Response; epoch: AbortController }> {
     const epoch = this.epoch, session = this.session;
     if (!session) throw authRequired();
@@ -237,7 +272,7 @@ export class BrowserApi {
     if (!response.ok) throw await failure(response);
     return { response, epoch };
   }
-  private async data<T>(path: string, method: "GET" | "POST", body: unknown,
+  private async data<T>(path: string, method: "GET" | "POST" | "PATCH", body: unknown,
     parse: (v: unknown) => T, signal?: AbortSignal): Promise<T> {
     const result = await this.authorized(path, method, body, signal);
     const value = parse(await json(result.response));
@@ -289,6 +324,60 @@ export class BrowserApi {
     this.assertEpoch(result.epoch);
     if (signal?.aborted) throw signal.reason;
     return outcome;
+  }
+  // ---------------------------------------------------------------- evaluation datasets (Day 15)
+  private evalPath(ws: string) { return "/v1/workspaces/" + uuid(ws) + "/eval/datasets"; }
+  private casePath(ws: string, ds: string, cid: string, action = "") { return this.evalPath(ws) + "/" + uuid(ds) + "/cases/" + uuid(cid) + action; }
+  evalDatasets(ws: string, cursor?: string, signal?: AbortSignal) {
+    return this.data(this.evalPath(ws) + "?limit=50" + (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""), "GET", undefined, parseDatasetPage, signal);
+  }
+  evalDataset(ws: string, ds: string, signal?: AbortSignal) {
+    return this.data(this.evalPath(ws) + "/" + uuid(ds), "GET", undefined, v => { const d = parseDatasetDetail(v); check(d.id === ds); return d; }, signal);
+  }
+  evalCases(ws: string, ds: string, filter: { status?: ReviewStatus; type?: CaseType; cursor?: string } = {}, signal?: AbortSignal) {
+    const q = ["limit=25", ...(filter.status ? ["status=" + filter.status] : []), ...(filter.type ? ["type=" + filter.type] : []),
+      ...(filter.cursor ? ["cursor=" + encodeURIComponent(filter.cursor)] : [])].join("&");
+    return this.data(this.evalPath(ws) + "/" + uuid(ds) + "/cases?" + q, "GET", undefined, v => {
+      const p = parseCasePage(v); check(p.items.every(c => c.datasetId === ds)); return p;
+    }, signal);
+  }
+  evalCase(ws: string, ds: string, cid: string, signal?: AbortSignal) {
+    return this.data(this.casePath(ws, ds, cid), "GET", undefined, v => {
+      const c = parseCaseDetail(v); check(c.id === cid && c.datasetId === ds); return c;
+    }, signal);
+  }
+  private caseWrite(ws: string, ds: string, cid: string, method: "PATCH" | "POST", action: string, body: unknown, signal?: AbortSignal) {
+    return this.data(this.casePath(ws, ds, cid, action), method, body, v => {
+      const c = parseCaseDetail(v); check(c.id === cid && c.datasetId === ds); return c;
+    }, signal);
+  }
+  editCase(ws: string, ds: string, cid: string, body: { revision: number; question?: string; referenceAnswer?: string | null;
+    caseType?: "single_hop" | "multi_hop"; reviewNote?: string | null }, signal?: AbortSignal) {
+    integer(body.revision, 1, 1_000_000);
+    return this.caseWrite(ws, ds, cid, "PATCH", "", body, signal);
+  }
+  approveCase(ws: string, ds: string, cid: string, body: { revision: number; checklist: Record<string, boolean>; reviewNote?: string | null }, signal?: AbortSignal) {
+    integer(body.revision, 1, 1_000_000);
+    return this.caseWrite(ws, ds, cid, "POST", "/approve", body, signal);
+  }
+  rejectCase(ws: string, ds: string, cid: string, body: { revision: number; reason?: string | null }, signal?: AbortSignal) {
+    integer(body.revision, 1, 1_000_000);
+    return this.caseWrite(ws, ds, cid, "POST", "/reject", body, signal);
+  }
+  reopenCase(ws: string, ds: string, cid: string, body: { revision: number }, signal?: AbortSignal) {
+    integer(body.revision, 1, 1_000_000);
+    return this.caseWrite(ws, ds, cid, "POST", "/reopen", body, signal);
+  }
+  promoteDataset(ws: string, ds: string, body: { lineage: string; approvalSnapshot: string; expectedApproved: number }, signal?: AbortSignal) {
+    return this.data(this.evalPath(ws) + "/" + uuid(ds) + "/golden", "POST", { ...body, confirm: true }, parsePromoteResult, signal);
+  }
+  /** Returns the exact bytes the server produced, after checking its integrity hash. */
+  async exportGolden(ws: string, ds: string, signal?: AbortSignal) {
+    const result = await this.authorized(this.evalPath(ws) + "/" + uuid(ds) + "/export", "GET", undefined, signal);
+    const raw = await bodyText(result.response, MAX_JSON_BYTES);
+    this.assertEpoch(result.epoch);
+    if (signal?.aborted) throw signal.reason;
+    return verifyGoldenExport(raw);
   }
   cancel(workspaceId: string, cid: string, mid: string, signal?: AbortSignal) {
     return this.data(messagePath(workspaceId, cid, mid) + "/cancel", "POST", {}, v => {

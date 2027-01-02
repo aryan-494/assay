@@ -11,6 +11,10 @@ const EXPECTED: Record<Permission, Role[]> = {
   "chat:ask": ["member", "admin", "owner"],
   "document:write": ["member", "admin", "owner"],
   "eval:run": ["member", "admin", "owner"],
+  // Day 15: reading datasets is open to viewers, reviewing needs a member, freezing a golden dataset needs an admin.
+  "eval:read": ["viewer", "member", "admin", "owner"],
+  "eval:review": ["member", "admin", "owner"],
+  "eval:freeze": ["admin", "owner"],
   "config:manage": ["admin", "owner"],
   "workspace:update": ["admin", "owner"],
   "member:manage": ["admin", "owner"],

@@ -480,13 +480,27 @@ def _run_raw(owner, settings, s3, tenant, gen):
     run_worker(st, Deps(st, s3, HashingEmbeddings(MODEL), testgen=TestgenModels(gen, gen, tg_settings())), once=True, worker_id="w-raw", workspace_ids=[tenant.ws])
 
 
+def insert_golden(conn, ws, user, name):
+    """Day 15: a golden dataset is complete, frozen and fully provenanced (migration 0004), so the fixture builds a valid one-case golden."""
+    src = conn.execute("INSERT INTO eval_datasets (workspace_id, name, kind, created_by) VALUES (%s, %s, 'synthetic', %s) RETURNING id", (ws, f"{name}-src", user)).fetchone()["id"]
+    gid = conn.execute(
+        "INSERT INTO eval_datasets (workspace_id, name, kind, created_by, frozen_by, lineage, version, source_dataset_id, freeze_manifest, snapshot_sha256) "
+        "VALUES (%s, %s, 'golden', %s, %s, %s, 1, %s, '{\"caseCount\": 1}'::jsonb, %s) RETURNING id",
+        (ws, name, user, user, f"{name}-lineage", src, "0" * 64)).fetchone()["id"]
+    conn.execute(
+        "INSERT INTO eval_cases (workspace_id, dataset_id, case_type, question, reference_answer, review_status, reviewed_by, reviewed_at, review_checklist, source_case_id) "
+        "VALUES (%s, %s, 'single_hop', 'A golden question?', 'a', 'approved', %s, now(), '{\"questionClear\": true}'::jsonb, gen_random_uuid())", (ws, gid, user))
+    conn.execute("UPDATE eval_datasets SET frozen_at = now() WHERE id = %s", (gid,))
+    return gid
+
+
 def test_jobs_naming_another_tenants_dataset_or_recipe_or_a_golden_dataset_fail(seed, settings, s3, owner, worker_conn):
     a, _ = make_tenant(seed, settings, s3, prefix="alpha", docs=3)
     b, _ = make_tenant(seed, settings, s3, prefix="zeta", docs=3)
     with tenant_tx(owner, b.ws):
         b_ds = owner.execute("INSERT INTO eval_datasets (workspace_id, name, kind, created_by) VALUES (%s, 'b', 'synthetic', %s) RETURNING id", (b.ws, b.user)).fetchone()["id"]
     with tenant_tx(owner, a.ws):
-        golden = owner.execute("INSERT INTO eval_datasets (workspace_id, name, kind, created_by) VALUES (%s, 'g', 'golden', %s) RETURNING id", (a.ws, a.user)).fetchone()["id"]
+        golden = insert_golden(owner, a.ws, a.user, 'g')
         mine = owner.execute("INSERT INTO eval_datasets (workspace_id, name, kind, created_by) VALUES (%s, 'm', 'synthetic', %s) RETURNING id", (a.ws, a.user)).fetchone()["id"]
     gen = PolicyLLM(owner=owner)
     base = {"workspaceId": str(a.ws), "minPassageChars": 100}
@@ -503,7 +517,9 @@ def test_jobs_naming_another_tenants_dataset_or_recipe_or_a_golden_dataset_fail(
         for k, jid in ids.items():
             row = owner.execute("SELECT status FROM jobs WHERE id = %s", (jid,)).fetchone()
             assert row["status"] == "failed", k
-        assert owner.execute("SELECT count(*) AS n FROM eval_cases").fetchone()["n"] == 0
+        # No job wrote a case anywhere; the only case present is the fixture's own single golden case (untouched).
+        assert owner.execute("SELECT count(*) AS n FROM eval_cases WHERE dataset_id <> %s", (golden,)).fetchone()["n"] == 0
+        assert owner.execute("SELECT count(*) AS n FROM eval_cases WHERE dataset_id = %s", (golden,)).fetchone()["n"] == 1
     assert gen.requests == []  # no model call was spent on any rejected request
 
 
@@ -551,7 +567,7 @@ def test_enqueue_refuses_non_members_viewers_and_frozen_or_golden_datasets(env, 
         with pytest.raises(TestgenPayloadError):
             enqueue_generate_testset(worker_conn, t.ws, outsider, "ds", {"indexConfigId": str(t.cfg)})
         with tenant_tx(owner, t.ws):
-            owner.execute("INSERT INTO eval_datasets (workspace_id, name, kind, created_by) VALUES (%s, 'gold', 'golden', %s)", (t.ws, t.user))
+            insert_golden(owner, t.ws, t.user, 'gold')
             owner.execute("INSERT INTO eval_datasets (workspace_id, name, kind, created_by, frozen_at) VALUES (%s, 'frz', 'synthetic', %s, now())", (t.ws, t.user))
         for name in ("gold", "frz"):
             with pytest.raises(DatasetUnavailable):

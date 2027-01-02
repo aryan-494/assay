@@ -27,10 +27,10 @@ export function integer(value: unknown, min: number, max: number): number {
   check(typeof value === "number" && Number.isInteger(value) && value >= min && value <= max);
   return value;
 }
-function finite(value: unknown): number { check(typeof value === "number" && Number.isFinite(value)); return value; }
-function bool(value: unknown): boolean { check(typeof value === "boolean"); return value; }
-function one<const T>(value: unknown, values: readonly T[]): T { check(values.includes(value as T)); return value as T; }
-function nullable<T>(value: unknown, parse: (value: unknown) => T): T | null {
+export function finite(value: unknown): number { check(typeof value === "number" && Number.isFinite(value)); return value; }
+export function bool(value: unknown): boolean { check(typeof value === "boolean"); return value; }
+export function one<const T>(value: unknown, values: readonly T[]): T { check(values.includes(value as T)); return value as T; }
+export function nullable<T>(value: unknown, parse: (value: unknown) => T): T | null {
   return value === null ? null : parse(value);
 }
 export function array<T>(value: unknown, max: number, parse: (value: unknown) => T): T[] {
@@ -41,7 +41,7 @@ export function code(value: unknown): string {
   check(typeof value === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value));
   return value;
 }
-function timestamp(value: unknown): string {
+export function timestamp(value: unknown): string {
   const result = string(value, 64, true);
   check(Number.isFinite(Date.parse(result)));
   return result;
