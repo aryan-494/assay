@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import type { Workspace } from "@/lib/chat-contract";
 import { Brand } from "@/components/auth/brand";
 import { useSession } from "@/components/auth/session-provider";
@@ -10,6 +10,7 @@ import { useSession } from "@/components/auth/session-provider";
 export function AppHeader({ current, workspaces = [] }: { current?: Workspace; workspaces?: Workspace[] }) {
   const { user, logout } = useSession();
   const router = useRouter();
+  const pathname = usePathname();
   const [leaving, setLeaving] = useState(false);
   async function signOut() {
     setLeaving(true);
@@ -27,6 +28,10 @@ export function AppHeader({ current, workspaces = [] }: { current?: Workspace; w
             {workspaces.map(ws => <option key={ws.id} value={ws.id}>{ws.name}</option>)}
           </select>
         </>}
+        {current && <nav className="app-nav" aria-label="Workspace sections">
+          <Link href={"/" + current.id + "/chat"} aria-current={pathname.startsWith("/" + current.id + "/chat") ? "page" : undefined}>Chat</Link>
+          <Link href={"/" + current.id + "/evaluation"} aria-current={pathname.startsWith("/" + current.id + "/evaluation") ? "page" : undefined}>Evaluation</Link>
+        </nav>}
       </div>
       <div className="app-header-right">
         {current && <Link href="/workspaces" className="header-link">Workspaces</Link>}

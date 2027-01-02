@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
 import { RequireSession } from "@/components/auth/session-gate";
 import { useSession } from "@/components/auth/session-provider";
@@ -16,6 +17,7 @@ export function WorkspaceShell({ workspaceId, children }: { workspaceId: string;
 }
 function WorkspaceGuard({ workspaceId, children }: { workspaceId: string; children: ReactNode }) {
   const { api, user } = useSession();
+  const pathname = usePathname();
   const query = useQuery({ queryKey: queryKeys.workspaces(user!.id), queryFn: ({ signal }) => api.workspaces(signal) });
   if (query.isPending) return <><AppHeader /><main className="center-state" role="status">Loading workspace…</main></>;
   if (query.isError) return <><AppHeader /><main className="center-state"><p role="alert">{uiError(query.error)}</p><button className="button secondary" onClick={() => void query.refetch()}>Try again</button></main></>;
@@ -26,7 +28,7 @@ function WorkspaceGuard({ workspaceId, children }: { workspaceId: string; childr
     <div className="app-shell">
       <AppHeader current={workspace} workspaces={query.data} />
       <div className="app-shell-body">
-        <ConversationSidebar />
+        {pathname.startsWith("/" + workspaceId + "/chat") && <ConversationSidebar />}
         <main className="app-content">{children}</main>
       </div>
     </div>
