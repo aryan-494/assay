@@ -21,6 +21,9 @@ import { JobService } from "./modules/jobs/jobs.service";
 import { jobsRouter } from "./modules/jobs/jobs.routes";
 import { workspacesRouter } from "./modules/workspaces/workspaces.routes";
 import { WorkspaceService } from "./modules/workspaces/workspaces.service";
+import { EvalService } from "./modules/eval/eval.service";
+import { GoldenService } from "./modules/eval/eval.golden";
+import { evalRouter } from "./modules/eval/eval.routes";
 import { chatRouter } from "./modules/chat/chat.routes";
 import type { ChatRuntime } from "./modules/chat/chat.runtime";
 
@@ -131,6 +134,9 @@ export function createApp(config: Config, logger: Logger, deps: AppDeps = {}): A
       }),
     );
     app.use("/v1/workspaces/:ws/jobs", jobsRouter(new JobService(), workspaces, tokens));
+    // Evidence checks read parsed document text, so the evaluation API needs the same object storage as uploads.
+    const evalService = new EvalService(deps.uploads.storage, logger);
+    app.use("/v1/workspaces/:ws/eval", evalRouter(evalService, new GoldenService(evalService), workspaces, tokens));
   }
   if (deps.chat) {
     app.use("/v1/workspaces/:ws/conversations", chatRouter({
