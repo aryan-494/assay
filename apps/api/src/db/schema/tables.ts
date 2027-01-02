@@ -454,6 +454,12 @@ export const evalDatasets = pgTable("eval_datasets", {
 	createdBy: uuid("created_by").notNull(),
 	frozenAt: timestamp("frozen_at", { withTimezone: true, mode: 'string' }),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	lineage: text(),
+	version: integer(),
+	sourceDatasetId: uuid("source_dataset_id"),
+	frozenBy: uuid("frozen_by"),
+	freezeManifest: jsonb("freeze_manifest"),
+	snapshotSha256: text("snapshot_sha256"),
 }, (table) => [
 	foreignKey({
 			columns: [table.workspaceId],
@@ -481,6 +487,12 @@ export const evalCases = pgTable("eval_cases", {
 	sourceMessageId: uuid("source_message_id"),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 	generation: jsonb(),
+	revision: integer().default(1).notNull(),
+	reviewedAt: timestamp("reviewed_at", { withTimezone: true, mode: 'string' }),
+	reviewChecklist: jsonb("review_checklist"),
+	reviewNote: text("review_note"),
+	sourceCaseId: uuid("source_case_id"),
+	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 }, (table) => [
 	index("eval_cases_dataset_idx").using("btree", table.datasetId.asc().nullsLast().op("text_ops"), table.reviewStatus.asc().nullsLast().op("text_ops")),
 	foreignKey({
